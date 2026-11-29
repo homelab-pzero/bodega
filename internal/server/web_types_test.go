@@ -648,7 +648,8 @@ const permalinkProbe = `
 (async () => {
   await init();
   await new Promise(setImmediate);
-  console.log(JSON.stringify({selected: selectedKey, detail: document.getElementById('detail').textContent, hash: location.hash}));
+  const d = document.getElementById('detail');
+  console.log(JSON.stringify({selected: selectedKey, detail: d.textContent, html: d._html, hash: location.hash}));
 })().catch(e => { console.error(e); process.exit(1); });
 `
 
@@ -666,6 +667,7 @@ func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
 		{"#git%2Fgithub%2Facme%2Ftool%2Fv1.2.0", "git/github/acme/tool/v1.2.0", ""},
 		{"#git%2Fgithub%2Facme%2Ftool%2Frelease%2F2.0", "git/github/acme/tool/release/2.0", ""},
 		{"#git%2Fgithub%2Fnobody%2Fthere", "", "github/nobody/there, which this server does not hold"},
+		{"#capture%3Aweb", "", "Captured from web"},
 	}
 	canned, err := json.Marshal(map[string]any{"/api/v1/packages": packages, "/api/v1/status": status})
 	if err != nil {
@@ -677,6 +679,7 @@ func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
 			var got struct {
 				Selected *string
 				Detail   string
+				HTML     string
 			}
 			if err := json.Unmarshal(out, &got); err != nil {
 				t.Fatalf("decode %q: %v", out, err)
@@ -688,7 +691,7 @@ func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
 			if sel != c.selected {
 				t.Errorf("selected %q, want %q", sel, c.selected)
 			}
-			if c.detail != "" && !strings.Contains(got.Detail, c.detail) {
+			if c.detail != "" && !strings.Contains(got.Detail+got.HTML, c.detail) {
 				t.Errorf("detail %q does not say %q", got.Detail, c.detail)
 			}
 			if got.Detail == "Loading..." {
@@ -961,10 +964,10 @@ func TestWebFleetFiltersAndBadges(t *testing.T) {
 	if !strings.Contains(got.Badge, ">2<") || !strings.Contains(got.Badge, "2 OSV advisories") {
 		t.Errorf("badge = %q", got.Badge)
 	}
-	if strings.Contains(got.Few, "<details") || !strings.Contains(got.Few, "db01, web") {
-		t.Errorf("two hosts should be listed inline: %q", got.Few)
+	if strings.Contains(got.Few, "<details") || !strings.Contains(got.Few, `data-host="db01">db01</a>, <a href="#" class="open" data-host="web">web</a>`) {
+		t.Errorf("two hosts should be listed inline as links: %q", got.Few)
 	}
-	if !strings.Contains(got.Many, "<summary>5 hosts</summary>") || !strings.Contains(got.Many, "h1, h2, h3, h4, h5") {
+	if !strings.Contains(got.Many, "<summary>5 hosts</summary>") || !regexp.MustCompile(`h1</a>, .*h2</a>, .*h3</a>, .*h4</a>, .*h5</a>`).MatchString(got.Many) {
 		t.Errorf("five hosts should collapse behind a count, sorted: %q", got.Many)
 	}
 }
@@ -985,5 +988,66 @@ func TestPackagesSummaryDropsOnlyTheSeverityRecord(t *testing.T) {
 	}
 	if _, ok := pm.Versions[0].Metadata[policy.OSVMetaSeverity]; !ok {
 		t.Error("summarizing the public copy changed the stored manifest")
+	}
+}
+
+// hostProbe opens a host page and a package with several versions, and checks
+// that a hostile host name reaches the page only as escaped data.
+const hostProbe = `
+(async () => {
+  await init();
+  showHost('web');
+  const host = document.getElementById('detail')._html;
+  const table = versionTableHtml('apt', 'openssl');
+  const flagged = mostFlaggedHtml('apt', entriesForType('apt'));
+  const evil = hostsSection();
+  console.log(JSON.stringify({host, table, flagged, evil, link: openLink("x'\"<b>", {host: "a'\"<b>"})}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+func TestWebHostPageVersionTableAndEscaping(t *testing.T) {
+	v := func(version, origin, vulns string) map[string]any {
+		md := map[string]string{"_origin": origin}
+		if vulns != "" {
+			md["vetting.osv.vulns"] = vulns
+		}
+		return map[string]any{"version": version, "capture_suite": "noble", "metadata": md}
+	}
+	canned, _ := json.Marshal(map[string]any{
+		"/api/v1/status": map[string]any{"entry_count": map[string]int{"apt": 2}},
+		"/api/v1/packages": map[string]any{"apt": []map[string]any{
+			{"name": "openssl", "type": "apt", "versions": []any{v("1.29", "ns0", "A,B"), v("1.30", "mail,web", "A"), v("3.12", "db01", "")}},
+			{"name": "curl", "type": "apt", "versions": []any{v("8.5", "web", "")}},
+		}},
+	})
+	out := runScript(t, hostProbe, "HARNESS_HASH=", "HARNESS_CANNED="+string(canned))
+	var got struct{ Host, Table, Flagged, Evil, Link string }
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+	for _, want := range []string{
+		"Captured from web",
+		"2 versions in the catalog name web as their origin, 1 flagged",
+		"bodega profile create CLASS --from-origin web --out CLASS.json",
+		`data-url="bodega profile create CLASS --from-origin web --out CLASS.json"`,
+	} {
+		if !strings.Contains(got.Host, want) {
+			t.Errorf("capture page lacks %q", want)
+		}
+	}
+	if strings.Index(got.Host, ">openssl<") > strings.Index(got.Host, ">curl<") {
+		t.Errorf("capture page should list flagged versions first: %q", got.Host)
+	}
+	if strings.Count(got.Table, `data-version=`) != 3 || !strings.Contains(got.Table, "Versions (3)") {
+		t.Errorf("openssl version table should list its 3 versions: %q", got.Table)
+	}
+	if !strings.Contains(got.Flagged, ">openssl<") || strings.Contains(got.Flagged, ">curl<") {
+		t.Errorf("most-flagged list should hold openssl only: %q", got.Flagged)
+	}
+	if strings.Contains(got.Link, `"<b>`) || strings.Contains(got.Link, `'"<b>`) || !strings.Contains(got.Link, `data-host="a&#39;&quot;&lt;b&gt;"`) {
+		t.Errorf("a hostile name was not escaped into the data attribute: %q", got.Link)
+	}
+	if strings.Contains(got.Host, "onclick") || strings.Contains(got.Evil, "onclick") {
+		t.Error("host views put a name into an onclick handler")
 	}
 }
