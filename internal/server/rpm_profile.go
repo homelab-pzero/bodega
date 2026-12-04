@@ -87,8 +87,11 @@ type rpmFilteredFile struct {
 // files, identified by the profile's fingerprint and the upstream checksums.
 type rpmProfileBuild struct {
 	key, fingerprint string
-	files            map[string]rpmFilteredFile
-	kept             int
+	// profile is the profile the build filtered under, which decides whether
+	// it can stand in for a build under a later version of that profile.
+	profile *entitle.Profile
+	files   map[string]rpmFilteredFile
+	kept    int
 }
 
 // rpmProfileBuilds holds each profile view's recent builds and the builds
@@ -104,9 +107,13 @@ type rpmProfileBuilds struct {
 	// for a request no previous build can stand in for; rpmProfileColdWait
 	// when zero.
 	timeout, wait, coldWait time.Duration
-	// running counts the build goroutines alive, so a test can let them end
-	// before its store goes away.
-	running sync.WaitGroup
+	// running counts the build goroutines alive and the workers holding a
+	// view's queued build, so shutdown and a test's cleanup can let them end
+	// before the store goes away. stopping is set when shutdown starts its
+	// wait; begin refuses past it, since an Add racing a Wait on a zero
+	// count is a WaitGroup misuse.
+	running  sync.WaitGroup
+	stopping bool
 	// ctx is the server's, which a build a profile change starts runs under.
 	ctx context.Context
 	// trees is every (profile, tree) a host bound to a profile asked for
@@ -138,6 +145,12 @@ const (
 	rpmBuildByRequest       = "request"
 	rpmBuildByProfileChange = "profile change"
 )
+
+// rpmProfileBuildsRunning is how many builds one view runs at once: the
+// build a profile change or request has under way, and one for the profile
+// as it stands now. Work past it waits for the view's queued build, so a
+// burst of edits never runs a build per edit, each slowed by the rest.
+const rpmProfileBuildsRunning = 2
 
 // rpmProfileBuildWait is how long a request waits on a build before it is
 // answered from the previous build or with a 503. A build that small
@@ -173,6 +186,15 @@ type rpmProfileSlot struct {
 	// generation it checked against still stands: a build that finished in
 	// between is checked first, or the same key is built twice.
 	gen uint64
+	// changing is set while the view's queue worker is alive: from a
+	// profile change, or a request that found rpmProfileBuildsRunning
+	// builds running, to the end of the last build it makes. changes counts
+	// the profile changes made since its current build began and requested
+	// whether a request joined it; either has it make one more build, under
+	// the profile as it stands then, which covers them all.
+	changing  bool
+	changes   int
+	requested bool
 }
 
 // rpmProfileJob is one build in progress. b and err are set before done is
@@ -187,6 +209,10 @@ type rpmProfileJob struct {
 // errRpmProfileBuilding is a request that found its view's build running past
 // its wait with no previous build it could serve.
 var errRpmProfileBuilding = errors.New("the profile's filtered metadata is still being built")
+
+// errRpmProfileStopping is a build asked for after shutdown began waiting on
+// the view's builds.
+var errRpmProfileStopping = errors.New("the server is stopping, so no filtered metadata build is started")
 
 // errRpmProfileSlow is a request whose budget ran out on the upstream
 // repomd.xml or the store before it had what it needed to answer.
@@ -342,11 +368,7 @@ func (c *rpmProfileBuilds) awaitView(ctx context.Context, view string, until tim
 	defer timer.Stop()
 	for {
 		sl.mu.Lock()
-		var job *rpmProfileJob
-		for _, j := range sl.running {
-			job = j
-			break
-		}
+		job := anyRpmProfileJob(sl.running)
 		sl.mu.Unlock()
 		if job == nil {
 			return
@@ -414,6 +436,28 @@ func (c *rpmProfileBuilds) setContext(ctx context.Context) {
 	c.ctx = ctx
 }
 
+// begin counts one more goroutine in running, unless shutdown has started
+// waiting on it.
+func (c *rpmProfileBuilds) begin() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping {
+		return false
+	}
+	c.running.Add(1)
+	return true
+}
+
+// stop waits for every build and queued build to end. Their context, the
+// server's, is canceled first by the caller, so each ends at its next
+// read or write rather than at the build timeout.
+func (c *rpmProfileBuilds) stop() {
+	c.mu.Lock()
+	c.stopping = true
+	c.mu.Unlock()
+	c.running.Wait()
+}
+
 func (c *rpmProfileBuilds) serverContext() context.Context {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -429,69 +473,65 @@ func (c *rpmProfileBuilds) count() int {
 	return c.built
 }
 
-// rpmProfileRepomd is the repomd.xml a host on p is served in place of doc.
-// A doc naming no primary lists no package, so it is served as it came.
-func (s *Server) rpmProfileRepomd(r *http.Request, t rpmTree, p *entitle.Profile, doc []byte) ([]byte, error) {
+// rpmProfileRepomd is the repomd.xml a host on p is served in place of doc,
+// and the version of p that grants it, which the caller publishes the
+// document under. That is p itself unless the request waited on the view's
+// queued build and the profile was edited meanwhile: the document then lists
+// what the edited profile grants, and held under p's fingerprint it would be
+// served as p's once an operator restored p. A doc naming no primary lists no
+// package, so it is served as it came.
+func (s *Server) rpmProfileRepomd(r *http.Request, t rpmTree, p *entitle.Profile, doc []byte) ([]byte, *entitle.Profile, error) {
 	data, err := parseRpmRepomd(doc)
 	if err != nil {
-		return nil, err
+		return nil, p, err
 	}
-	b, err := s.rpmProfileFiles(r, t, p, data)
+	b, granted, err := s.rpmProfileFilesFor(r, t, p, data)
 	if err != nil || b == nil {
-		return doc, err
+		return doc, granted, err
 	}
-	return rpmRewriteRepomd(doc, b)
+	doc, err = rpmRewriteRepomd(doc, b)
+	return doc, granted, err
 }
 
-// rpmProfileFiles is p's build over the upstream files data names, made when
-// no build for this fingerprint and these checksums is held or one of its
-// files has gone from the store. It answers within r's budget: with the
-// build, with the previous build when that one can stand in for it, or with
-// errRpmProfileBuilding or errRpmProfileSlow.
+// rpmProfileFiles is rpmProfileFilesFor without the profile that grants the
+// build.
 func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile, data []rpmRepomdData) (*rpmProfileBuild, error) {
-	end := rpmBudgetEnd(r)
+	b, _, err := s.rpmProfileFilesFor(r, t, p, data)
+	return b, err
+}
+
+// rpmProfileFilesFor is p's build over the upstream files data names, made
+// when no build for this fingerprint and these checksums is held or one of
+// its files has gone from the store. It answers within r's budget: with the
+// build, with the previous build when that one can stand in for it, or with
+// errRpmProfileBuilding or errRpmProfileSlow. It returns too the version of
+// p the answer stands for, the live one when the request joined the view's
+// queued work and adopted it.
+func (s *Server) rpmProfileFilesFor(r *http.Request, t rpmTree, p *entitle.Profile, data []rpmRepomdData) (*rpmProfileBuild, *entitle.Profile, error) {
+	r = withRpmBudget(r)
 	entries, stamps, key := rpmProfileBuildKey(p, data)
 	if _, ok := entries["primary"]; !ok {
-		return nil, nil
+		return nil, p, nil
 	}
 	if s.typeStore(manifest.TypeRpm) == nil {
-		return nil, errors.New("no storage backend holds the rpm type, so a filtered metadata file has nowhere to live")
+		return nil, p, errors.New("no storage backend holds the rpm type, so a filtered metadata file has nowhere to live")
 	}
 
 	fingerprint := p.Fingerprint(manifest.TypeRpm)
 	sl := s.rpmProfileBuilds.slot(rpmProfileView(t, p))
-	var job *rpmProfileJob
-	for job == nil {
-		sl.mu.Lock()
-		recent, gen := slices.Clone(sl.recent), sl.gen
-		sl.mu.Unlock()
-		for _, b := range recent {
-			if b.key != key {
-				continue
-			}
-			stored, ok := s.rpmProfileBuildStored(end, r, t, b)
-			if !ok {
-				return nil, errRpmProfileSlow
-			}
-			if stored {
-				return b, nil
-			}
-		}
-		sl.mu.Lock()
-		if job = sl.running[key]; job == nil && sl.gen == gen {
-			job = s.startRpmProfileBuild(context.WithoutCancel(r.Context()), r, rpmBuildByRequest, sl, t, p, key, fingerprint, entries, stamps)
-		}
-		sl.mu.Unlock()
-	}
 
 	// A previous build under this fingerprint lists what the profile grants
-	// today over an older upstream; one under another fingerprint would list
-	// what an edited profile no longer grants, so it is never served. It
-	// stands in only for a document naming the same filtered types it built:
-	// rpmRewriteRepomd leaves an entry the build has no file for as the
-	// upstream's, which would list the unfiltered file, and cannot add one
-	// the document lacks.
-	stands := func(b *rpmProfileBuild) bool { return b.fingerprint == fingerprint && b.coversTypes(entries) }
+	// today over an older upstream. One under an earlier version of the
+	// profile stands in only when the edit widened the set, so every package
+	// it lists the profile still grants; one made under a profile that
+	// granted anything today's refuses would list what the edit withdrew, so
+	// it is never served. It stands in only for a document naming the same
+	// filtered types it built: rpmRewriteRepomd leaves an entry the build
+	// has no file for as the upstream's, which would list the unfiltered
+	// file, and cannot add one the document lacks.
+	stands := func(b *rpmProfileBuild) bool {
+		return (b.fingerprint == fingerprint || p.Widens(manifest.TypeRpm, b.profile)) && b.coversTypes(entries)
+	}
 	// The warm wait is for a request that has an answer if the build is late:
 	// a build that stands in and whose files are all still stored. A record
 	// of one whose files are gone serves nothing, so it counts as none.
@@ -509,36 +549,132 @@ func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile,
 		}
 		return nil
 	}
-	var waitEnd time.Time
-	if servable() != nil {
-		wait := s.rpmProfileBuilds.wait
-		if wait <= 0 {
-			wait = rpmProfileBuildWait
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
 		}
-		waitEnd = time.Now().Add(wait)
-		if last := end.Add(-rpmProfileFallbackReserve); last.Before(waitEnd) {
-			waitEnd = last
+	}()
+	joined := false
+	for {
+		// A request that joined the view's queued work carries no build of
+		// its own: the profile it was asked under may have been edited
+		// since, and building that version once a slot opens would replay a
+		// fingerprint the queued build already superseded. It looks again
+		// under the profile as it stands, which is what the queued build
+		// makes, so every such request converges on that one key. With no
+		// live version left that governs rpm, the queued build makes nothing,
+		// and the request may start nothing either: it waits out the builds
+		// running and answers from what they and earlier builds stored.
+		mayStart := true
+		if joined {
+			if live := s.rpmProfileNamed(p.Name()); live != nil && rpmFilters(live) {
+				p = live
+				entries, stamps, key = rpmProfileBuildKey(p, data)
+				fingerprint = p.Fingerprint(manifest.TypeRpm)
+			} else {
+				mayStart = false
+			}
 		}
-	} else {
+		sl.mu.Lock()
+		recent, gen := slices.Clone(sl.recent), sl.gen
+		sl.mu.Unlock()
+		for _, b := range recent {
+			if b.key != key {
+				continue
+			}
+			stored, ok := s.rpmProfileBuildStored(rpmBudgetEnd(r), r, t, b)
+			if !ok {
+				return nil, p, errRpmProfileSlow
+			}
+			if stored {
+				return b, p, nil
+			}
+		}
+		// With the view at its limit the request's work joins the queued
+		// build, which reads the profile when it starts, and the request
+		// waits on whichever running build ends first before looking again.
+		var job, other *rpmProfileJob
+		exhausted := false
+		sl.mu.Lock()
+		if job = sl.running[key]; job == nil && sl.gen == gen {
+			switch {
+			case !mayStart:
+				other = anyRpmProfileJob(sl.running)
+				exhausted = other == nil
+			case len(sl.running) < rpmProfileBuildsRunning:
+				job = s.startRpmProfileBuild(context.WithoutCancel(r.Context()), r, rpmBuildByRequest, sl, t, p, key, fingerprint, entries, stamps)
+			default:
+				other = anyRpmProfileJob(sl.running)
+				s.queueRpmProfileWorkLocked(sl, p, t, false)
+				joined = true
+			}
+		}
+		sl.mu.Unlock()
+		if job == nil && other == nil {
+			if exhausted {
+				if b := servable(); b != nil {
+					return b, p, nil
+				}
+				return nil, p, errRpmProfileBuilding
+			}
+			continue
+		}
+
+		if timer == nil {
+			timer = time.NewTimer(time.Until(s.rpmProfileWaitEnd(r, servable() != nil)))
+		}
+		var wait <-chan struct{}
+		if job != nil {
+			wait = job.done
+		} else {
+			wait = other.done
+		}
+		select {
+		case <-wait:
+			if job != nil {
+				return job.b, p, job.err
+			}
+			continue
+		case <-r.Context().Done():
+			return nil, p, r.Context().Err()
+		case <-timer.C:
+		}
+		if b := servable(); b != nil {
+			return b, p, nil
+		}
+		return nil, p, errRpmProfileBuilding
+	}
+}
+
+// rpmProfileWaitEnd is when a request waiting on its view's builds stops
+// waiting and is answered without its own: the warm wait when a previous
+// build can answer in its place, the cold wait when none can.
+func (s *Server) rpmProfileWaitEnd(r *http.Request, warm bool) time.Time {
+	if !warm {
 		// Nothing can answer in the build's place, and dnf does not honor
 		// Retry-After on repomd.xml: a 503 here fails the client's install
 		// outright, so the request holds on for as long as dnf will, and
 		// what it reads after the build gets the rest of that time.
-		waitEnd = s.rpmProfileBuilds.rpmColdEnd(r)
+		return s.rpmProfileBuilds.rpmColdEnd(r)
 	}
-	timer := time.NewTimer(time.Until(waitEnd))
-	defer timer.Stop()
-	select {
-	case <-job.done:
-		return job.b, job.err
-	case <-r.Context().Done():
-		return nil, r.Context().Err()
-	case <-timer.C:
+	wait := s.rpmProfileBuilds.wait
+	if wait <= 0 {
+		wait = rpmProfileBuildWait
 	}
-	if b := servable(); b != nil {
-		return b, nil
+	waitEnd := time.Now().Add(wait)
+	if last := rpmBudgetEnd(r).Add(-rpmProfileFallbackReserve); last.Before(waitEnd) {
+		waitEnd = last
 	}
-	return nil, errRpmProfileBuilding
+	return waitEnd
+}
+
+// anyRpmProfileJob is one of running, nil when it is empty.
+func anyRpmProfileJob(running map[string]*rpmProfileJob) *rpmProfileJob {
+	for _, job := range running {
+		return job
+	}
+	return nil
 }
 
 // rpmProfileBuildKey is the filtered entries of data, their timestamps, and
@@ -575,9 +711,9 @@ func rpmProfileBuildKey(p *entitle.Profile, data []rpmRepomdData) (entries map[s
 	return entries, stamps, key
 }
 
-// prebuildRpmProfiles starts a build for every remembered tree of each
-// profile set holds whose rpm fingerprint old did not, so the first host to
-// ask after an edit is not the one that waits on it. old is nil before the
+// prebuildRpmProfiles starts or queues a build for every remembered tree of
+// each profile set holds whose rpm fingerprint old did not, so the first host
+// to ask after an edit is not the one that waits on it. old is nil before the
 // bindings were first read, when nothing is remembered yet.
 func (s *Server) prebuildRpmProfiles(old, set *profileSet) {
 	if set == nil || old == set {
@@ -601,51 +737,143 @@ func (s *Server) prebuildRpmProfiles(old, set *profileSet) {
 			continue
 		}
 		for _, t := range s.rpmProfileBuilds.treesFor(p.Name()) {
-			s.rpmProfileBuilds.running.Add(1)
-			go func() {
-				defer s.rpmProfileBuilds.running.Done()
-				s.prebuildRpmProfile(p, t)
-			}()
+			s.queueRpmProfilePrebuild(p, t)
 		}
 	}
 }
 
+// queueRpmProfilePrebuild builds t for the profile p is a version of, one
+// profile change at a time.
+func (s *Server) queueRpmProfilePrebuild(p *entitle.Profile, t rpmTree) {
+	sl := s.rpmProfileBuilds.slot(rpmProfileView(t, p))
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	s.queueRpmProfileWorkLocked(sl, p, t, true)
+}
+
+// queueRpmProfileWorkLocked hands the view's queued build a profile change,
+// or a request's work when change is false. With the view's worker alive it
+// only records it, and when the worker's current build ends it makes one
+// more under the profile as it stands then, which covers everything
+// recorded. Its builds wait for the view to drop under
+// rpmProfileBuildsRunning, and a build running is never canceled for a newer
+// change; its result is kept under its own key. The worker is counted in
+// running from the first change to the last build's end, so a queued build
+// is waited for from the moment it is queued. The caller holds sl.mu.
+func (s *Server) queueRpmProfileWorkLocked(sl *rpmProfileSlot, p *entitle.Profile, t rpmTree, change bool) {
+	if sl.changing {
+		if change {
+			sl.changes++
+		} else {
+			sl.requested = true
+		}
+		return
+	}
+	if !s.rpmProfileBuilds.begin() {
+		return
+	}
+	sl.changing = true
+	name := p.Name()
+	cause := rpmBuildByRequest
+	if change {
+		cause = rpmBuildByProfileChange
+	}
+	go func() {
+		defer s.rpmProfileBuilds.running.Done()
+		for {
+			for p != nil && rpmFilters(p) {
+				job, busy := s.prebuildRpmProfile(p, t, cause)
+				if busy == nil {
+					if job != nil {
+						<-job.done
+					}
+					break
+				}
+				<-busy.done
+				p = s.rpmProfileNamed(name)
+			}
+			sl.mu.Lock()
+			n, requested := sl.changes, sl.requested
+			sl.changes, sl.requested = 0, false
+			if n == 0 && !requested {
+				sl.changing = false
+			}
+			sl.mu.Unlock()
+			if n == 0 && !requested {
+				return
+			}
+			p = s.rpmProfileNamed(name)
+			cause = rpmBuildByRequest
+			if n > 0 {
+				cause = rpmBuildByProfileChange
+			}
+			if n > 1 {
+				s.logger.Info("rpm profile changes made during a build are rebuilt together",
+					"profile", name, "repository", t.id(), "cause", rpmBuildByProfileChange, "changes", n)
+			}
+		}
+	}()
+}
+
+// rpmProfileNamed is the profile called name in the live binding set, nil
+// when no host is bound to it any longer.
+func (s *Server) rpmProfileNamed(name string) *entitle.Profile {
+	set := s.profiles.Load()
+	if set == nil {
+		return nil
+	}
+	for _, p := range set.byIdentity {
+		if p != nil && p.Name() == name {
+			return p
+		}
+	}
+	return nil
+}
+
 // prebuildRpmProfile starts p's build of t over the upstream repomd.xml as
 // bodega reads it now, under the server's context, unless one for the same
-// key is running or held.
-func (s *Server) prebuildRpmProfile(p *entitle.Profile, t rpmTree) {
+// key is running or held. It returns the build for that key that is running,
+// nil when none is, and busy, a build to wait on before trying again, when
+// the view already runs rpmProfileBuildsRunning.
+func (s *Server) prebuildRpmProfile(p *entitle.Profile, t rpmTree, cause string) (job, busy *rpmProfileJob) {
 	ctx := s.rpmProfileBuilds.serverContext()
 	if ctx.Err() != nil || s.typeStore(manifest.TypeRpm) == nil {
-		return
+		return nil, nil
 	}
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "/rpm/"+t.id()+"/repodata/repomd.xml", nil)
 	if err != nil {
-		return
+		return nil, nil
 	}
 	doc, err := s.rpmRead(r, t, "repomd.xml", func(w http.ResponseWriter, req *http.Request) { s.handleRpmRepomd(w, req, t) })
 	if err == nil {
 		var data []rpmRepomdData
 		if data, err = parseRpmRepomd(doc); err == nil {
-			s.startRpmProfilePrebuild(ctx, r, p, t, data)
-			return
+			return s.startRpmProfilePrebuild(ctx, r, p, t, data, cause)
 		}
 	}
 	s.logger.Warn("could not read the upstream repomd.xml to rebuild a changed profile's filtered rpm metadata; the next request for it builds it",
 		"profile", p.Name(), "repository", t.id(), "error", err)
+	return nil, nil
 }
 
-func (s *Server) startRpmProfilePrebuild(ctx context.Context, r *http.Request, p *entitle.Profile, t rpmTree, data []rpmRepomdData) {
+func (s *Server) startRpmProfilePrebuild(ctx context.Context, r *http.Request, p *entitle.Profile, t rpmTree, data []rpmRepomdData, cause string) (job, busy *rpmProfileJob) {
 	entries, stamps, key := rpmProfileBuildKey(p, data)
 	if _, ok := entries["primary"]; !ok {
-		return
+		return nil, nil
 	}
 	sl := s.rpmProfileBuilds.slot(rpmProfileView(t, p))
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
-	if sl.running[key] != nil || slices.ContainsFunc(sl.recent, func(b *rpmProfileBuild) bool { return b.key == key }) {
-		return
+	if job := sl.running[key]; job != nil {
+		return job, nil
 	}
-	s.startRpmProfileBuild(ctx, r, rpmBuildByProfileChange, sl, t, p, key, p.Fingerprint(manifest.TypeRpm), entries, stamps)
+	if slices.ContainsFunc(sl.recent, func(b *rpmProfileBuild) bool { return b.key == key }) {
+		return nil, nil
+	}
+	if len(sl.running) >= rpmProfileBuildsRunning {
+		return nil, anyRpmProfileJob(sl.running)
+	}
+	return s.startRpmProfileBuild(ctx, r, cause, sl, t, p, key, p.Fingerprint(manifest.TypeRpm), entries, stamps), nil
 }
 
 // coversTypes reports whether b filtered exactly the types entries names.
@@ -673,6 +901,11 @@ func (b *rpmProfileBuild) coversTypes(entries map[string]rpmRepomdData) bool {
 // the upstream fetch's records).
 func (s *Server) startRpmProfileBuild(parent context.Context, r *http.Request, cause string, sl *rpmProfileSlot, t rpmTree, p *entitle.Profile, key, fingerprint string, entries map[string]rpmRepomdData, stamps map[string]int64) *rpmProfileJob {
 	job := &rpmProfileJob{done: make(chan struct{}), started: time.Now()}
+	if !s.rpmProfileBuilds.begin() {
+		job.err = errRpmProfileStopping
+		close(job.done)
+		return job
+	}
 	sl.running[key] = job
 	timeout := s.rpmProfileBuilds.timeout
 	if timeout <= 0 {
@@ -681,6 +914,15 @@ func (s *Server) startRpmProfileBuild(parent context.Context, r *http.Request, c
 	s.logger.Info("rpm profile build started", "profile", p.Name(), "repository", t.id(), "cause", cause)
 	ctx := context.WithValue(parent, rpmBudgetKey{}, nil)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
+	// A request's build, detached from the request, outlives it but not the
+	// server: shutdown waits for every build, and one left to its timeout
+	// would hold the process for up to that long. A parent that can be
+	// canceled is the server's already, and hooking it again would race its
+	// own error, so a deadline could end the build as canceled.
+	unhook := func() bool { return false }
+	if parent.Done() == nil {
+		unhook = context.AfterFunc(s.rpmProfileBuilds.serverContext(), cancel)
+	}
 	owner := &rpmBuildOwner{}
 	br := r.Clone(withRpmBuildOwner(ctx, owner))
 	// The job is retired by this goroutine alone, once, when the work returns
@@ -688,9 +930,9 @@ func (s *Server) startRpmProfileBuild(parent context.Context, r *http.Request, c
 	// context, so a write or cached read can outlast the deadline; the work is
 	// then abandoned with its result unread, and nothing it does afterwards
 	// reaches recent, running or the log.
-	s.rpmProfileBuilds.running.Add(1)
 	go func() {
 		defer s.rpmProfileBuilds.running.Done()
+		defer unhook()
 		defer cancel()
 		type result struct {
 			b   *rpmProfileBuild
@@ -818,7 +1060,7 @@ func (s *Server) rpmBuildProfileFiles(r *http.Request, t rpmTree, p *entitle.Pro
 	if err != nil {
 		return nil, fmt.Errorf("primary %s of %s: %w", primary.Location.Href, t.id(), err)
 	}
-	b = &rpmProfileBuild{key: key, fingerprint: fingerprint, files: map[string]rpmFilteredFile{}, kept: len(kept)}
+	b = &rpmProfileBuild{key: key, fingerprint: fingerprint, profile: p, files: map[string]rpmFilteredFile{}, kept: len(kept)}
 	for _, typ := range rpmFilteredTypes {
 		e, ok := entries[typ]
 		if !ok {
@@ -1093,7 +1335,6 @@ func rpmSHA256Hex(b []byte) string {
 // store under its own checksum; any other entry is the upstream's file.
 func (s *Server) handleRpmProfileMetadata(w http.ResponseWriter, r *http.Request, t rpmTree, p *entitle.Profile, href string) {
 	r = withRpmBudget(r)
-	end := rpmBudgetEnd(r)
 	type read struct {
 		b   []byte
 		err error
@@ -1102,7 +1343,7 @@ func (s *Server) handleRpmProfileMetadata(w http.ResponseWriter, r *http.Request
 	entry, err := s.rpmHeldEntry(r, t, match)
 	if err != nil {
 		var doc []byte
-		got, ok := rpmBounded(end, func() read {
+		got, ok := rpmBounded(rpmBudgetEnd(r), func() read {
 			d, err := s.rpmRead(r, t, "repomd.xml", func(w http.ResponseWriter, req *http.Request) { s.handleRpmRepomd(w, req, t) })
 			return read{d, err}
 		})
@@ -1111,7 +1352,7 @@ func (s *Server) handleRpmProfileMetadata(w http.ResponseWriter, r *http.Request
 			err = errRpmProfileSlow
 		}
 		if err == nil {
-			doc, err = s.rpmProfileRepomd(r, t, p, doc)
+			doc, _, err = s.rpmProfileRepomd(r, t, p, doc)
 		}
 		if err == nil {
 			entry, err = rpmEntryIn(doc, match)
