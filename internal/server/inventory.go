@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/ravinald/bodega/internal/inventory"
 	"github.com/ravinald/bodega/internal/inventory/osquery"
 	"github.com/ravinald/bodega/internal/inventory/reconcile"
+	"github.com/ravinald/bodega/internal/manifest"
 
 	// Inventory source types. One import per type is its registration.
 	_ "github.com/ravinald/bodega/internal/inventory/cyclonedx"
@@ -109,28 +111,130 @@ func (s *Server) newReconciler(instances []*inventory.Instance) *reconcile.Recon
 	return rc
 }
 
+// inventoryReadable gates the inventory reads: requireAdmin, then a store to
+// read from.
+func (s *Server) inventoryReadable(w http.ResponseWriter, r *http.Request) bool {
+	if !s.requireAdmin(w, r) {
+		return false
+	}
+	if s.auditDB == nil || s.reconciler == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "audit database not configured"})
+		return false
+	}
+	return true
+}
+
+// recordInventoryRead writes the row for every inventory read past the admin
+// gate, answered or not: which hosts run what is the record a person who reads
+// it would rather not leave, and asking after a host that is gone says as much
+// about the reader as a hit does. So the reader is named, and status is the
+// HTTP status the read answered, which keeps a 404 from reading as data
+// handed over. audit.DB.Record puts an exchanged token's subject and issuer on
+// the row; the token id goes in details for a token or a session, and the
+// subject asked about is the host identity or the package.
+func recordInventoryRead(db *audit.DB, r *http.Request, status int, subject map[string]string) {
+	if db == nil {
+		return
+	}
+	details := map[string]string{"route": r.Pattern, "path": truncateField(r.URL.Path, maxDetailField),
+		"http_status": strconv.Itoa(status)}
+	if id := tokenIDOf(r); id != "" {
+		details["token_id"] = id
+	}
+	if as, ok := sessionOf(r); ok {
+		details["session_method"] = as.Method
+	}
+	ev := audit.Event{EventType: audit.EventInventory, PkgType: "inventory", Status: audit.InventoryRead,
+		ClientIP: ClientIP(r), Identity: Identity(r), UserAgent: truncateField(r.UserAgent(), maxDetailField)}
+	for k, v := range subject {
+		if v == "" {
+			continue
+		}
+		details[k] = truncateField(v, maxDetailField)
+		switch k {
+		case "identity", "package":
+			ev.PkgName = truncateField(v, maxDetailField)
+		case "version":
+			ev.PkgVersion = truncateField(v, maxDetailField)
+		}
+	}
+	blob, err := json.Marshal(details)
+	if err != nil {
+		blob = []byte("{}")
+	}
+	ev.Details = string(blob)
+	ctx, cancel := auditContext(r)
+	defer cancel()
+	_ = db.Record(ctx, ev)
+}
+
+// handleAPIInventoryHosts answers GET /api/v1/inventory: every host the
+// mapping knows, as `bodega inventory hosts --json` prints them.
+func (s *Server) handleAPIInventoryHosts(w http.ResponseWriter, r *http.Request) {
+	if !s.inventoryReadable(w, r) {
+		return
+	}
+	subject := map[string]string{"identity": "*"}
+	hosts, err := s.reconciler.Hosts(r.Context())
+	if err != nil {
+		s.logger.Error("could not list inventory hosts", "error", err)
+		recordInventoryRead(s.auditDB, r, http.StatusInternalServerError, subject)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not list the inventory hosts"})
+		return
+	}
+	recordInventoryRead(s.auditDB, r, http.StatusOK, subject)
+	writeJSON(w, http.StatusOK, hosts)
+}
+
 // handleAPIInventory answers GET /api/v1/inventory/{identity}: the host's
 // current installed set, classified, as `bodega inventory report --json`
 // prints it.
 func (s *Server) handleAPIInventory(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
+	if !s.inventoryReadable(w, r) {
 		return
 	}
-	if s.auditDB == nil || s.reconciler == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "audit database not configured"})
-		return
-	}
-	rep, err := s.reconciler.Host(r.Context(), r.PathValue("identity"))
+	identity := r.PathValue("identity")
+	subject := map[string]string{"identity": identity}
+	rep, err := s.reconciler.Host(r.Context(), identity)
 	if errors.Is(err, reconcile.ErrUnknownIdentity) {
+		recordInventoryRead(s.auditDB, r, http.StatusNotFound, subject)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
 	if err != nil {
-		s.logger.Error("could not assemble a host's inventory", "identity", r.PathValue("identity"), "error", err)
+		s.logger.Error("could not assemble a host's inventory", "identity", identity, "error", err)
+		recordInventoryRead(s.auditDB, r, http.StatusInternalServerError, subject)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not read the host's inventory"})
 		return
 	}
+	recordInventoryRead(s.auditDB, r, http.StatusOK, subject)
 	writeJSON(w, http.StatusOK, rep)
+}
+
+// handleAPIInventoryByPackage answers GET
+// /api/v1/inventory/by-package/{type}/{name}[?version=]: the hosts whose
+// latest report holds the package, as `bodega inventory by-package --json`
+// prints them.
+func (s *Server) handleAPIInventoryByPackage(w http.ResponseWriter, r *http.Request) {
+	if !s.inventoryReadable(w, r) {
+		return
+	}
+	t, name, version := r.PathValue("type"), r.PathValue("name"), r.URL.Query().Get("version")
+	subject := map[string]string{"package": t + "/" + name, "version": version}
+	if !manifest.IsKnownType(t) {
+		recordInventoryRead(s.auditDB, r, http.StatusNotFound, subject)
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("unknown type %q", t)})
+		return
+	}
+	hosts, err := s.reconciler.HostsRunning(r.Context(), t, name, version)
+	if err != nil {
+		s.logger.Error("could not list the hosts running a package", "type", t, "name", name, "error", err)
+		recordInventoryRead(s.auditDB, r, http.StatusInternalServerError, subject)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not read the inventory"})
+		return
+	}
+	recordInventoryRead(s.auditDB, r, http.StatusOK, subject)
+	writeJSON(w, http.StatusOK, hosts)
 }
 
 // isInventoryPush is one of the exemptions MutationAuthMiddleware asks about.

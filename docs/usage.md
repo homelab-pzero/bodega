@@ -577,7 +577,7 @@ Merged into apt/osquery: 1 version(s) added, 0 already held
 
 #### `--origin`
 
-Every version entry records the host it was cataloged from, under the `_origin` metadata key. `bodega pkg convert` stamps it and the import preserves what arrives. The field is what lets a catalog holding four hosts' inventories answer which machine contributed a row, and what lets a baseline set for a class of host be built from the machine that defines the class.
+Every version entry records the host it was cataloged from, under the `_origin` metadata key. `bodega pkg convert` stamps it and the import preserves what arrives. The field is what lets a catalog holding four hosts' inventories answer which machine contributed a row, and what lets a baseline set for a class of host be built from the machine that defines the class. The package read routes return it only to a caller holding `admin`; see [What each reader sees](#what-each-reader-sees). `bodega profile create --from-origin` reads the store directly and needs no token.
 
 `--origin` sets it on a file that carries none: an inventory captured by hand, or a manifest written before the field existed. A file whose entries already name a _different_ host fails the import, naming both:
 
@@ -1452,6 +1452,20 @@ The cookie is `__Host-bodega_session`, set `HttpOnly`, `Secure`, `SameSite=Lax` 
 
 Every sign-in writes a `create` row and every sign-out a `delete` row, with `pkg_type` `session`, `pkg_name` the token id, and `details` naming `session_method` (`token`) and `token_id`. A sign-out whose session already ended, or from a browser that no longer holds the cookie, still writes its row; `token_id` is left out when the session row is gone. Every refusal writes a `denied` row with status `session_refused` and `details.reason`: `token_unknown`, `token_expired`, `inventory_only`, `plaintext`, `cross_origin`, `rate_limited` or `malformed_request`. Neither the pasted token nor the session id appears in any row or log line: trace-level logging records no request or response body under `/api/v1/auth/`, and the cookie is never forwarded to an upstream.
 
+#### What each reader sees
+
+The page never shows a real host to someone who has not signed in. Which host runs a package, and which packages a host runs, is reachable only to a caller holding `admin`:
+
+| Reader                                 | Packages, versions, advisories | Captures table, `host:` filter, capture pages | **Hosts** view, host reports, **Hosts running this version** |
+| -------------------------------------- | ------------------------------ | --------------------------------------------- | ------------------------------------------------------------ |
+| Anonymous                              | Yes                            | No: the read routes omit `_origin`            | No, and the page sends no request under `/api/v1/inventory`  |
+| Signed in with a `read` token          | Yes                            | No: the read routes omit `_origin`            | No, and the page sends no request under `/api/v1/inventory`  |
+| Signed in with a token holding `admin` | Yes                            | Yes                                           | Yes, from inside `admin_permit_cidr`                         |
+
+Signed in with `admin`, the tree gains a **Hosts** button. It lists every mapped host with its sources, its latest report, the sources that have gone silent (no report within twice their interval) and its finding counts by class, worst first. Selecting a host shows its report as [`bodega inventory report`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline) prints it, with the components the catalog holds advisories against first, and a version's detail gains a **Hosts running this version** list. These views link as `#hosts` and `#host:{identity}`; opened signed out or without `admin`, either shows the sign-in field and nothing about the host. From an address outside `admin_permit_cidr` the views do not load, whatever the token, and the page says the address is outside `admin_permit_cidr` rather than that sign-in failed.
+
+The rule holds for every route, not only the page: a response to a caller without `admin` never names a host from a capture, an inventory report, the audit trail or the refusal queue. That includes a tokenless caller on the bodega host itself under the default loopback-only `admin_permit_cidr`: the posture lets it mutate without a token, and still shows it no host. Signing out drops the capture hosts the page already holds and clears a capture or host view on screen. A token holding `admin` and not `read` signs in and opens the host views, though the package catalog refuses it.
+
 ### `bodega token revoke <id|label>`
 
 Revokes a token by its short ID or label, removing it from the database.
@@ -1502,7 +1516,7 @@ Every add and remove writes an audit row: a `create` or `delete` event with `pkg
 
 The first write to a list copies the config file's value in and says so. After that the database owns the list and the file's entry is inert; see **Configuration** below.
 
-### `bodega inventory <sources|bind|unbind|unbound|report|hosts|accept|baseline>`
+### `bodega inventory <sources|bind|unbind|unbound|report|hosts|by-package|accept|baseline>`
 
 Lists the configured inventory sources, manages the mapping from each source's host ids to bodega identities, and reads and steers reconciliation. See [Inventory](#inventory) and [Reconciliation](#reconciliation).
 
@@ -1513,12 +1527,13 @@ bodega inventory bind <source> <external-id> <identity>
 bodega inventory unbind <source> <external-id>
 bodega inventory report <identity> [--class <c,...>] [--json]
 bodega inventory hosts [--json]
+bodega inventory by-package <type> <name> [--version <v>] [--json]
 bodega inventory accept <identity> [--report <id>] [--comment <text>]
 bodega inventory accept --profile <name> [--comment <text>]
 bodega inventory baseline <identity> [--json]
 ```
 
-`report` exits 1 when a component of the host's current set is `refused`, `unknown` or `unclassified`, or two sources disagree, whatever `--class` narrows the output to; 0 otherwise. `accept` writes a `create` audit row with `pkg_type=inventory-baseline`.
+`report` exits 1 when a component of the host's current set is `refused`, `unknown` or `unclassified`, or two sources disagree, whatever `--class` narrows the output to; 0 otherwise. `by-package` lists every mapped host whose latest report from some source holds the package, one line per host and source, with the installed version, the source and when that report arrived: which hosts may be running a version an advisory names. Names and versions compare as classification compares them, so `--version 3.0.13` matches a report of `1:3.0.13` and a pypi name matches in any spelling. `accept` writes a `create` audit row with `pkg_type=inventory-baseline`.
 
 ### `bodega osquery secret <create|list|revoke>`, `bodega osquery extension`
 
@@ -2654,7 +2669,7 @@ The body never carries a credential, an upstream URL, an internal hostname, a st
 **Finding the incident.** The incident is written into the details of the audit row the refusal recorded, beside the URL, the key and the digests the body leaves out. `bodega audit events` prints the row but not its details, so read them from the API on the server's loopback:
 
 ```bash
-curl -s 'http://127.0.0.1:8080/api/v1/audit?name=left-pad&limit=200' | grep 650285e650d5
+curl -s -H "Authorization: Bearer $BODEGA_TOKEN" 'http://127.0.0.1:8080/api/v1/audit?name=left-pad&limit=200' | grep 650285e650d5
 ```
 
 | Check                                                                                       | Audit row                                               |
@@ -3978,7 +3993,7 @@ An override request goes through [`bodega override`](#bodega-override-requestapp
 
 **Audit.** Each resolution writes a `queue` event (`bodega audit events --type queue`) with status `approved` or `dismissed`, and the rule, override or profile write it made records its own event as the matching command would. The rows live in the `refusal_queue` and `refusal_queue_requesters` tables of the embedded SQLite store (migration 035).
 
-The TUI's `Q` key and [`/api/v1/queue`](#queue-endpoints) do the same, and the web UI dashboard shows the open rows read-only.
+The TUI's `Q` key and [`/api/v1/queue`](#queue-endpoints) do the same, and the web UI dashboard shows the open rows read-only to a session signed in with `admin` or `approve`.
 
 ### `bodega discover ...`
 
@@ -7869,14 +7884,14 @@ A bodega token is a bearer credential with scopes. Operators mint long-lived one
 
 Every token carries one or more scopes. `read` and `write` may be narrowed to package types with a colon. Each scope is granted only by naming it: `admin` implies neither `approve` nor `superadmin`, and neither of those implies `admin`. The operator who sets policy does not also approve exceptions to it, and nobody approving exceptions can mint a second voter.
 
-| Scope        | Reaches                                                                                                                                                                                                                 |
-| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read`       | Every `GET` and `HEAD` that is not an admin route: the package routes (`/apt/`, `/pypi/`, `/npm/`, `/go/` and the rest), the `/api/v1/packages` reads, `/client/`, status, metrics, git clone                           |
-| `write`      | `POST /api/v1/packages/{type}`, `POST /api/v1/packages/import`, `DELETE /api/v1/packages/{type}/{name}`, the hide and freeze toggles, and `POST /api/v1/overrides` (requesting an override)                             |
-| `admin`      | `/api/v1/policies`, read and write; `GET` on `/api/v1/audit`, `/api/v1/config`, `/api/v1/inventory/{identity}` and `/api/v1/profiles/{name}/pins`, which take no write; `GET /api/v1/overrides` and `GET /api/v1/queue` |
-| `approve`    | `POST /api/v1/overrides/{id}/approve` and `/reject`, `POST /api/v1/queue/{id}/approve` and `/dismiss`; `GET /api/v1/overrides` and `GET /api/v1/queue`                                                                  |
-| `superadmin` | `/api/v1/tokens`: minting, listing and revoking tokens                                                                                                                                                                  |
-| `inventory`  | Reads, plus the push routes inventory sources register. Combines with no other scope; see [Inventory token scope](#inventory-token-scope)                                                                               |
+| Scope        | Reaches                                                                                                                                                                                                                                                                                                                                     |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read`       | Every `GET` and `HEAD` that is not an admin route: the package routes (`/apt/`, `/pypi/`, `/npm/`, `/go/` and the rest), the `/api/v1/packages` reads, `/client/`, status, metrics, git clone                                                                                                                                               |
+| `write`      | `POST /api/v1/packages/{type}`, `POST /api/v1/packages/import`, `DELETE /api/v1/packages/{type}/{name}`, the hide and freeze toggles, and `POST /api/v1/overrides` (requesting an override)                                                                                                                                                 |
+| `admin`      | `/api/v1/policies`, read and write; `GET` on `/api/v1/audit`, `/api/v1/config`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}` and `/api/v1/profiles/{name}/pins`, which take no write; `GET /api/v1/overrides` and `GET /api/v1/queue`; the `_origin` metadata key on the package reads |
+| `approve`    | `POST /api/v1/overrides/{id}/approve` and `/reject`, `POST /api/v1/queue/{id}/approve` and `/dismiss`; `GET /api/v1/overrides` and `GET /api/v1/queue`                                                                                                                                                                                      |
+| `superadmin` | `/api/v1/tokens`: minting, listing and revoking tokens                                                                                                                                                                                                                                                                                      |
+| `inventory`  | Reads, plus the push routes inventory sources register. Combines with no other scope; see [Inventory token scope](#inventory-token-scope)                                                                                                                                                                                                   |
 
 The two lists, `GET /api/v1/overrides` and `GET /api/v1/queue`, take `admin` or `approve`: an approver needs the pending rows to vote on, and an operator needs the record of what was granted. Every other route takes exactly the scope in its row. Binding a token to an identity, and editing `oidc_providers`, happen on the host through the CLI and the config file, which only root reaches.
 
@@ -7903,7 +7918,7 @@ Forbidden: token 3f9c... lacks scope "write:pypi", which POST /api/v1/packages/p
 
 The refusal is a `denied` audit row with status `token_scope`, and its `details` name `token_id`, `scope` and `missing_scope`.
 
-**What scopes do not change.** They constrain a token that is presented. A request that presents none is decided as before: the read path is open, an admin read inside `admin_permit_cidr` needs no token, and a server whose `admin_permit_cidr` is loopback-only takes mutations from localhost with no token. A credential that matches no token on a read is treated as no credential. The token routes (`/api/v1/tokens`) are the exception: they need a `superadmin` token in every posture, and refuse a request with no token, an unmatched one or an expired one with `401`. See [Threat model](threat-model.md).
+**What scopes do not change.** They constrain a token that is presented. A request that presents none is decided as before on the read path, which is open, and on mutations, which a server whose `admin_permit_cidr` is loopback-only takes from localhost with no token. An admin read needs a token or web session holding the route's scope in every posture, from localhost too, and a tokenless one gets `403`: each can name a host. A credential that matches no token on a read is treated as no credential. The token routes (`/api/v1/tokens`) are the exception: they need a `superadmin` token in every posture, and refuse a request with no token, an unmatched one or an expired one with `401`. See [Threat model](threat-model.md).
 
 **Tokens minted before scopes.** Every existing token migrates to `read,write,admin`, so nothing in use stops working. `bodega doctor` warns once per unexpired token still holding all three unrestricted, under the check `token-scope`, with the command to mint a narrower one; `bodega token list` counts them. Downgrading to a release without scopes deletes every token narrower than `read,write,admin` and every exchanged token, rather than widening them.
 
@@ -8139,7 +8154,7 @@ A version entry's `url` may carry userinfo, `https://user:secret@host/path`, or 
 
 The four `GET /api/v1/packages` routes answer every caller, so they publish every `url` with the userinfo, the query and the fragment removed, username included, whatever the caller's address or token: `https://audit-user:audit-secret@private.example/latest` is served as `https://private.example/latest`, `//audit-user@private.example/latest` as `//private.example/latest`, and the git forms `audit-user#audit-secret@private.example:repo.git` and `ssh://audit-user#audit-secret@private.example/repo.git` as `private.example:repo.git` and `ssh://private.example/repo.git`, since git hands ssh everything before the host as the username, and `https://private.example/latest?token=secret#frag` as `https://private.example/latest`. Where readers disagree about where the authority ends, the cut takes the widest reading, so a url with no path whose query or fragment holds an `@` is published shorter than it is. The query goes whole rather than by parameter name, because nothing about `?token=`, `?access_token=`, `?X-Amz-Signature=` or the next spelling says which values are secret; a git scp path holding a `?` or `#` is published cut there. The username goes too because a GitHub or GitLab token written as `https://<token>@host/` is a bare username, and masking the password alone would publish it whole. The web UI reads these routes, so it shows the same form. The stored manifest is untouched, and `bodega show pkg`, `bodega pkg export`, `bodega pkg edit`, the TUI and the builder's output, which read the store on the server host rather than the API, still print the url as written.
 
-`freebsd.refused[].error` on `/api/v1/status` quotes an entry's url, so it is empty for a caller outside `admin_permit_cidr`. `repo` and `abi` stay public on every row, so a client can still tell a refused repository from an absent one. Inside `admin_permit_cidr` the error is returned in full with no token, and so is the before and after manifest JSON on `/api/v1/audit`: on reads, the admin range is the boundary for the stored credential. See [Threat model](threat-model.md) for every surface and the boundary it sits behind.
+`freebsd.refused[].error` on `/api/v1/status` quotes an entry's url, so it is empty for a caller outside `admin_permit_cidr`. `repo` and `abi` stay public on every row, so a client can still tell a refused repository from an absent one. Inside `admin_permit_cidr` the error is returned in full with no token. The before and after manifest JSON on `/api/v1/audit` needs both the admin range and a token or session holding `admin`, like every admin read. See [Threat model](threat-model.md) for every surface and the boundary it sits behind.
 
 A binary entry with no `filename` is stored under its url's last segment. For a url with no path, that segment is the authority, so the object key is `binaries/<name>/<version>/user:secret@host`. The read routes publish every binary entry with a `filename` of `~/<tag>/<display>`, and the web UI links to it as `/binaries/<name>/<version>/~/<tag>/<display>`. Every entry gets one, not only those whose stored name carries userinfo: a request for a stored name is served from the backend of the first entry of its version, so an entry of the same version and name added later on another backend would take over a link built from the stored name. `<display>` comes from the explicit `filename` or the published url, never the stored url, so no spelling of the url puts its userinfo back, and it takes no part in the lookup. The tag is 32 hex digits of an HMAC over the package name, the version, the storage backend the entry records and the stored name, keyed by the server's token pepper, so it depends on that entry alone and nobody without the pepper can derive it or test a guessed credential against it. A server with no pepper cannot mint a tag that resolves, and a stored name is served from whichever entry of its version comes first, so a link built from one would pass to an entry later added ahead of it. It publishes no download link instead: every binary entry's `filename` is the withheld alias, `~/00000000000000000000000000000000/<display>`, which answers 404, and the web UI shows no download link for it. The server logs `could not load or create pepper file` at startup when it is in this state.
 
@@ -8309,11 +8324,11 @@ These mirror [`bodega override`](#bodega-override-requestapproverejectlist), and
 | POST   | `/api/v1/queue/{id}/approve`          | Approve (JSON body: `{reason, expires, confirm_near_popular}`); answers what the approval did. An `allow-list` row near a popular name answers 400 and stays open without `confirm_near_popular` naming that name |
 | POST   | `/api/v1/queue/{id}/dismiss`          | Dismiss (JSON body: `{reason}`)                                                                                                                                                                                   |
 
-These mirror [`bodega queue`](#bodega-queue-listapprovedismiss). The list needs `admin` or `approve`, because it names each requester and client address. Approving and dismissing need `approve`: approving writes an allow-list rule or a profile pin, which grants an exception the way an override vote does, and a CI token holding `write` must not do that for the package it was refused. A token without the scope gets `403` naming it. The list is an admin read restricted by `admin_permit_cidr`. Both resolutions pass the mutation gate and then, like the override routes, require a bearer token bound to an identity, which is recorded as the actor: approving can file an override request, and the two-person rule needs a name on it. Approving a `malware` row or an `invalid` provenance row answers `409` naming the check; a row that is not open answers `409`, an unknown id `404`.
+These mirror [`bodega queue`](#bodega-queue-listapprovedismiss). The list needs `admin` or `approve`. It names each requester and client address only to a token holding `admin`; to one holding `approve` alone, every requester's `identity` and `client_ip` are blank, because a requester is a host and an approver decides on the package, the check and the request count. The row an approval or dismissal answers with is blanked the same way. Approving and dismissing need `approve`: approving writes an allow-list rule or a profile pin, which grants an exception the way an override vote does, and a CI token holding `write` must not do that for the package it was refused. A token without the scope gets `403` naming it. The list is an admin read restricted by `admin_permit_cidr`. Both resolutions pass the mutation gate and then, like the override routes, require a bearer token bound to an identity, which is recorded as the actor: approving can file an override request, and the two-person rule needs a name on it. Approving a `malware` row or an `invalid` provenance row answers `409` naming the check; a row that is not open answers `409`, an unknown id `404`.
 
 `POST /api/v1/policy/revet` is the threat-feed webhook. It sits outside `admin_permit_cidr` and the bearer-token requirement, and is authenticated by an HMAC over its body instead; see [Re-vet webhook](#re-vet-webhook).
 
-Mutation endpoints and the eight admin reads (`/api/v1/audit`, `/api/v1/config`, `/api/v1/policies`, `/api/v1/tokens`, `/api/v1/inventory/{identity}`, `/api/v1/profiles/{name}/pins`, `/api/v1/overrides` and `/api/v1/queue`) are restricted by `admin_permit_cidr`, which defaults to localhost only (`127.0.0.0/8`, `::1/128`). Requests from IPs outside the permit list get a 403, and an empty list permits nobody.
+Mutation endpoints and the ten admin reads (`/api/v1/audit`, `/api/v1/config`, `/api/v1/policies`, `/api/v1/tokens`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}`, `/api/v1/profiles/{name}/pins`, `/api/v1/overrides` and `/api/v1/queue`) are restricted by `admin_permit_cidr`, which defaults to localhost only (`127.0.0.0/8`, `::1/128`). Requests from IPs outside the permit list get a 403 whose body names `admin_permit_cidr`, and an empty list permits nobody. An admin read also needs a token or web session holding its scope, from every address including localhost, and answers `403` naming the missing token without one.
 
 That list lives in the audit database and is read per request, so `bodega acl admin add|remove` takes effect on a running server without a restart. `config.json` seeds it on first start and is ignored afterwards; see **Configuration**.
 
@@ -8868,7 +8883,7 @@ An object cached before bodega kept origins, filled by a path that fetches nothi
 | `client_ip_unparsable`     | Mutation whose resolved client IP is not an address                                                                                                                                                                                                                                                                |
 | `ip_not_permitted`         | Mutation from outside `admin_permit_cidr`                                                                                                                                                                                                                                                                          |
 | `no_tokens_configured`     | Remote mutation while no API token exists                                                                                                                                                                                                                                                                          |
-| `token_missing`            | Mutation with no Bearer credential                                                                                                                                                                                                                                                                                 |
+| `token_missing`            | Mutation with no Bearer credential, or an admin read with none once `admin_permit_cidr` reaches beyond this host (`details.route` is `admin-read`)                                                                                                                                                                 |
 | `token_invalid`            | Bearer presented, matched no stored hash                                                                                                                                                                                                                                                                           |
 | `token_expired`            | Bearer matched a token past its `expires_at`                                                                                                                                                                                                                                                                       |
 | `token_scope`              | A token presented on a route its scopes do not reach, read or mutation. `details` carries `token_id`, `scope` and `missing_scope`                                                                                                                                                                                  |
@@ -8876,7 +8891,7 @@ An object cached before bodega kept origins, filled by a path that fetches nothi
 | `session_refused`          | A web sign-in at `POST /api/v1/auth/session` was refused. `details.reason` says why and `details.token_id` names the token when one matched; the token itself is never recorded. See [Web sign-in](#web-sign-in)                                                                                                   |
 | `session_csrf`             | A `POST`, `PATCH` or `DELETE` authorized by a session cookie arrived without this server's `Origin` or the session's `X-Bodega-CSRF` value. `details.reason` says which                                                                                                                                            |
 | `signature_invalid`        | A `POST /api/v1/policy/revet` body that is unsigned, mis-signed, stale or replayed. `details.reason` says which. See [Re-vet webhook](#re-vet-webhook)                                                                                                                                                             |
-| `admin_only`               | One of the eight admin reads (audit, config, policies, tokens, `inventory/{identity}`, `profiles/{name}/pins`, overrides, queue) from outside `admin_permit_cidr`                                                                                                                                                  |
+| `admin_only`               | One of the ten admin reads (audit, config, policies, tokens, `inventory`, `inventory/{identity}`, `inventory/by-package/...`, `profiles/{name}/pins`, overrides, queue) from outside `admin_permit_cidr`                                                                                                           |
 | `entry_frozen`             | `DELETE` on a package whose every version is frozen. The caller cleared the admin gate, which is what makes the attempt worth a row                                                                                                                                                                                |
 | `version_constraint`       | An npm, gomod, maven, rubygems or cargo request for a version outside the entry's `version_constraint`. `pkg_version` carries the version that was refused, `details` the constraint and the entry's own version                                                                                                   |
 | `push_refused`             | A git smart-HTTP push against a read-only mirror, on the `info/refs?service=git-receive-pack` probe or the `git-receive-pack` POST. `pkg_name` is the namespace, `details` the repository path. The POST reaches this only from inside `admin_permit_cidr`; from anywhere else `ip_not_permitted` refuses it first |
@@ -9416,13 +9431,40 @@ An identity baseline copies the components of the accepted reports, with name, v
 
 #### Audit events
 
-Each arriving report with at least one `refused` or `unknown` component writes one `inventory` event with status `bypass`, the identity, the source instance as its name, and `details` holding the report id and the counts per class. A report that produces source-disagreement findings writes one `inventory` event with status `source_disagreement`, with the report id, the number of findings and the instances involved. Both go to the configured `audit_sink` and obey `audit_events`.
+Each arriving report with at least one `refused` or `unknown` component writes one `inventory` event with status `bypass`, the identity, the source instance as its name, and `details` holding the report id and the counts per class. A report that produces source-disagreement findings writes one `inventory` event with status `source_disagreement`, with the report id, the number of findings and the instances involved. Both go to the configured `audit_sink` and obey `audit_events`. A read through the [inventory routes](#inventory-reads) writes a third, with status `read`.
 
 #### Limits
 
 Classification reads the served set through the audit sink. With `audit_sink` set to `syslog` or `jsonl` there is no table to read, so reports are stored unclassified and read `unclassified`, the server logs an `ERROR` per report, and `bodega inventory report` exits 1 for every host they cover. No `inventory` audit event is written for them. Each arriving report reads every distinct object bodega has served to anyone, which on a large `sqlite` event table is a scan per report.
 
 What reconciliation can and cannot prove about a host, and why it is not SLSA Dependency L3, is in the [threat model](threat-model.md#host-inventory-reconciliation).
+
+### Inventory reads
+
+Three admin reads answer what the CLI answers, for a tool or the web page:
+
+| Route                                                        | Answers                                                                                      | CLI equivalent                                     |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `GET /api/v1/inventory`                                      | Every mapped host: sources, staleness, counts by class                                       | `bodega inventory hosts --json`                    |
+| `GET /api/v1/inventory/{identity}`                           | One host's classified current set                                                            | `bodega inventory report <identity> --json`        |
+| `GET /api/v1/inventory/by-package/{type}/{name}[?version=v]` | Each host and source whose latest report holds the package, with the version and report time | `bodega inventory by-package <type> <name> --json` |
+
+```bash
+curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
+  'https://bodega.example.com/api/v1/inventory/by-package/apt/openssl?version=3.0.13-0ubuntu3.4'
+```
+
+```json
+[{"identity": "web-01", "ecosystem": "apt", "name": "openssl", "version": "3.0.13-0ubuntu3.4", "source": "osq", "report_id": 412, "reported_at": "2026-12-04T09:58:11Z"}]
+```
+
+Each needs the `admin` scope and an address in `admin_permit_cidr`. A token without `admin` gets `403` naming the scope, an address outside the list gets `403` naming `admin_permit_cidr`, and a tokenless request gets `403` naming the missing token, from localhost under the default loopback-only list too.
+
+Every read past the address and token check writes an `inventory` event with status `read`, a `404` for a host or type bodega does not know included: the identity asked about (`*` for the list) or the package as `pkg_name`, the version asked about, and `details` holding the route, the path, the `http_status` the read answered, the `token_id` of the token or session that read and, for a session, `session_method`. A token minted by an [exchange](#ci-token-exchange) also puts its subject and issuer on the row.
+
+Each component in a host's report carries `advisories`, the OSV ids the catalog records today against the version the host reports, matched as classification matches them (the name canonicalized, an apt or rpm epoch dropped). They are read when the report is, not when it arrived, so an advisory published since counts. The web page and the TUI flag and order components from this field, so a session holding `admin` without `read`, which the catalog refuses, still sees which components are flagged. `bodega inventory report` prints them under each component; it reads them from the catalog, and warns on stderr without failing when the catalog cannot be loaded.
+
+The same rule hides hosts elsewhere. The package reads (`/api/v1/packages` and the routes under it) drop the `_origin` metadata key, which names the hosts a captured version came from, for a caller without `admin`, and return it unchanged to one holding it. So do the hide and freeze toggles (`PATCH /api/v1/packages/{type}/{name}/hide`, `/freeze` and their per-version forms), which answer with the stored entry: the stored `_origin` is untouched. See [What each reader sees](#what-each-reader-sees).
 
 ### Mapping
 
@@ -9667,6 +9709,7 @@ With the Sources pane focused:
 | `I`                     | Initialize an s3 backend's bucket, as `bodega init` does, after a confirmation naming the backend, bucket and region. It acts on s3 backends only, and asks which one when several are configured. Esc cancels while it reaches the backend |
 | `L`                     | Query the audit log                                                                                                                                                                                                                         |
 | `Q`                     | Open the refusal queue: `a` approves and `x` dismisses the row under the cursor, each after prompting for a reason; see [`bodega queue`](#bodega-queue-listapprovedismiss)                                                                  |
+| `i`                     | Open the host inventory; see [Inventory popup](#inventory-popup)                                                                                                                                                                            |
 | `G`                     | Configure an [integration](#integrations-view): pick a type, then fill in the form generated from its descriptor                                                                                                                            |
 | `T`                     | Open the token manager                                                                                                                                                                                                                      |
 | `Ctrl+R`                | Reload the manifests (any pane)                                                                                                                                                                                                             |
@@ -9688,9 +9731,13 @@ With the Log pane focused:
 
 Both queries are case-insensitive substring matches, applied on every keystroke, and they match the text a line prints rather than the escape sequences that color it. The pane title carries the query and the match position, `/apt (2/17)` for a find and `filter:apt (17)` for a filter. `n` and `N` wrap at the ends. The current match is highlighted, which is also how you spot a query with no hits: the count reads `(0/0)` and nothing is marked.
 
-The `?` help lays its sections into as many columns as the terminal is wide enough to hold, fewest first, because the full list is 55 rows and a popup cannot scroll. Sections are never split across a column break, and the reading order runs down a column then across. A terminal too narrow for two columns gets the single-column list back, taller than the screen.
+The `?` help lays its sections into as many columns as the terminal is wide enough to hold, fewest first, because the full list is 56 rows and a popup cannot scroll. Sections are never split across a column break, and the reading order runs down a column then across. A terminal too narrow for two columns gets the single-column list back, taller than the screen.
 
 ![The ? help popup in a single column: navigation, entry management, build pipeline, storage operations, audit, integrations, Log pane, audit results table and form editor keys](images/tui-help.png)
+
+### Inventory popup
+
+`i` opens the hosts `bodega inventory hosts` lists: identity, sources, latest report, the sources gone silent and the finding counts by class. `Enter` on a host opens its report as `bodega inventory report` prints it, with the components the catalog holds advisories against first. The components, the sources and any source disagreements scroll as one list sized to the terminal, so a long disagreement list never pushes the first flagged component off screen; `Up`/`Down` scroll it, `Esc` returns to the hosts and `r` on the hosts reloads them. It reads the audit database the TUI already holds open, through the same code as the CLI, so it needs no sign-in and writes no `inventory` read row.
 
 ### Config editor
 

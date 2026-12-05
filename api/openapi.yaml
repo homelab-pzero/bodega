@@ -33,7 +33,7 @@ info:
     | Request | From an address outside `admin_permit_cidr` | From inside it, list is localhost only | From inside it, list reaches past localhost |
     | --- | --- | --- | --- |
     | Reads of packages, status and metrics | No token needed | No token needed | No token needed |
-    | The admin reads: audit, config, policies, inventory, profile pins, the override and queue lists | `403` | No token needed, except the override list | No token needed, except the override list |
+    | The admin reads: audit, config, policies, inventory, profile pins, the override and queue lists | `403` | A token holding the route's scope, and for the override list one naming an identity | A token holding the route's scope, and for the override list one naming an identity |
     | `POST`, `PATCH` and `DELETE` | `403` | No token needed | A token holding the route's scope |
     | Requesting or voting on an override, approving or dismissing a queue row | `403` | A token that names an identity | A token that names an identity |
     | `/api/v1/tokens` | `403` | A token holding `superadmin` | A token holding `superadmin` |
@@ -941,6 +941,81 @@ paths:
         "413":
           description: Body over the source's max_body_bytes
 
+  /api/v1/inventory:
+    get:
+      summary: The hosts bodega holds inventory reports for
+      description: >
+        Every identity the host mapping knows, including mapped hosts that
+        never reported, sorted by identity, as `bodega inventory hosts --json`
+        prints them: each source instance mapped to the host with its last
+        report and whether it is stale, and the host's component counts by
+        class. Needs the admin scope and an address in admin_permit_cidr, and
+        writes an audit row naming the reader.
+      operationId: listInventoryHosts
+      tags: [inventory]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: One entry per mapped host
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/InventoryHostSummary"
+        "403":
+          description: >-
+            Caller is not in admin_permit_cidr, presented no token or web
+            session, or its token lacks admin. No address stands in for a
+            token, loopback included.
+        "503":
+          description: Audit database not configured
+
+  /api/v1/inventory/by-package/{type}/{name}:
+    get:
+      summary: The hosts whose latest report holds a package
+      description: >
+        One entry per mapped host and source instance whose latest report
+        holds the package, with the installed version, the instance that
+        reported it and when that report arrived, as `bodega inventory
+        by-package --json` prints them. The answer to which hosts may be
+        running a vulnerable version. Names and versions compare the way
+        classification compares them. Needs the admin scope and an address in
+        admin_permit_cidr, and writes an audit row naming the reader and the
+        package.
+      operationId: listInventoryHostsByPackage
+      tags: [inventory]
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PackageType"
+        - $ref: "#/components/parameters/PackageName"
+        - name: version
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Only hosts holding this version
+      responses:
+        "200":
+          description: The hosts holding the package, sorted by identity and instance
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/InventoryPackageHost"
+        "403":
+          description: >-
+            Caller is not in admin_permit_cidr, presented no token or web
+            session, or its token lacks admin. No address stands in for a
+            token, loopback included.
+        "404":
+          description: Unknown package type
+        "503":
+          description: Audit database not configured
+
   /api/v1/inventory/{identity}:
     get:
       summary: A host's installed set, classified against what bodega served it
@@ -956,7 +1031,8 @@ paths:
         and another enabled instance covering that ecosystem omits. alert is
         true when a component is refused, unknown or unclassified, or there is
         a disagreement, which is when `bodega inventory report` exits 1.
-        Admin-gated like the other /api/v1 reads.
+        Needs the admin scope and an address in admin_permit_cidr, and writes
+        an audit row naming the reader and the identity.
       operationId: getInventoryHost
       tags: [inventory]
       security:
@@ -976,7 +1052,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/InventoryHostReport"
         "403":
-          description: Caller is not in admin_permit_cidr
+          description: >-
+            Caller is not in admin_permit_cidr, presented no token or web
+            session, or its token lacks admin. No address stands in for a
+            token, loopback included.
         "404":
           description: No inventory source maps this identity
         "503":
@@ -1959,8 +2038,9 @@ paths:
         One row per (type, package, version, check) a client was refused,
         most recently refused first, each with the identities and client
         addresses that asked. Rows are written whatever `discover_mode` says.
-        Restricted to IPs in `admin_permit_cidr`, and a token presented must
-        hold `admin` or `approve`.
+        Restricted to IPs in `admin_permit_cidr`, and needs a token or web
+        session holding `admin` or `approve`. Each requester's `identity` and
+        `client_ip` are blank unless it holds `admin`: a requester is a host.
       operationId: listQueue
       tags: [status]
       parameters:
@@ -2270,8 +2350,8 @@ components:
       description: |
         API token generated with `bodega token generate`, or minted by
         `POST /api/v1/auth/exchange`. Required for POST, PATCH and DELETE when
-        `admin_permit_cidr` reaches past localhost, and on the token, override
-        and queue routes in every posture. The introduction's Authentication
+        `admin_permit_cidr` reaches past localhost, and on every admin read and
+        the token, override and queue routes in every posture. The introduction's Authentication
         section has the full rule.
 
   parameters:
@@ -3105,6 +3185,12 @@ components:
           type: string
         metadata:
           type: object
+          description: >-
+            The `_origin` key, the hosts a captured version was cataloged
+            from, is present only for a caller presenting a token or web
+            session that holds the admin scope. Every other caller, a
+            tokenless one on loopback included, gets the metadata without
+            it.
           additionalProperties:
             type: string
 
@@ -3884,6 +3970,45 @@ components:
           items:
             $ref: "#/components/schemas/InventorySourceDisagreement"
 
+    InventoryHostSummary:
+      type: object
+      properties:
+        identity:
+          type: string
+        alert:
+          type: boolean
+          description: A component is refused, unknown or unclassified, or two sources disagree
+        counts:
+          type: object
+          description: Components per class, and stale instances under "stale"
+          additionalProperties:
+            type: integer
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/InventorySourceState"
+
+    InventoryPackageHost:
+      type: object
+      properties:
+        identity:
+          type: string
+        ecosystem:
+          type: string
+        name:
+          type: string
+          description: The name as the report spells it
+        version:
+          type: string
+        source:
+          type: string
+          description: The source instance whose latest report holds it
+        report_id:
+          type: integer
+        reported_at:
+          type: string
+          format: date-time
+
     InventorySourceState:
       type: object
       properties:
@@ -3939,6 +4064,11 @@ components:
           enum: [refused, foreign-origin, unknown, unattributed, unclassified, served, baseline]
         reason:
           type: string
+        advisories:
+          type: array
+          items:
+            type: string
+          description: OSV ids the catalog records against this version when the report is read; absent when none
 
     InventorySourceDisagreement:
       type: object

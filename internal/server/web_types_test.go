@@ -654,6 +654,11 @@ func TestWebTreeNamesClipInsideTheirColumn(t *testing.T) {
 	}
 }
 
+// adminSession is the session read of a browser signed in with a token
+// holding admin. The page keeps a catalog's capture hosts only for such a
+// reader, as the server sends them only to one.
+var adminSession = map[string]any{"authenticated": true, "token_id": "t1", "scopes": "read,admin", "csrf": "c"}
+
 // permalinkProbe loads the page under a hash and reports what it selected and
 // what the detail pane says. A probe that resolved nothing used to leave the
 // pane on its initial "Loading...", which is what a stuck page looks like.
@@ -670,8 +675,10 @@ func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
 	packages := map[string]any{"git": []map[string]any{
 		{"name": "github/mailcow/mailcow-dockerized", "type": "git", "versions": []any{}},
 		{"name": "github/acme/tool", "type": "git", "versions": []map[string]any{{"ref": "v1.2.0"}, {"ref": "release/2.0"}}},
+	}, "apt": []map[string]any{
+		{"name": "curl", "type": "apt", "versions": []map[string]any{{"version": "8.5.0", "metadata": map[string]string{"_origin": "web"}}}},
 	}}
-	status := map[string]any{"entry_count": map[string]int{"git": 2}}
+	status := map[string]any{"entry_count": map[string]int{"git": 2, "apt": 1}}
 	cases := []struct {
 		hash, selected, detail string
 	}{
@@ -681,8 +688,11 @@ func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
 		{"#git%2Fgithub%2Facme%2Ftool%2Frelease%2F2.0", "git/github/acme/tool/release/2.0", ""},
 		{"#git%2Fgithub%2Fnobody%2Fthere", "", "github/nobody/there, which this server does not hold"},
 		{"#capture%3Aweb", "", "Captured from web"},
+		// No version names db as its origin, which is also what a reader
+		// without admin sees for every host: the read routes drop _origin.
+		{"#capture%3Adb", "", "signed-in token holding admin"},
 	}
-	canned, err := json.Marshal(map[string]any{"/api/v1/packages": packages, "/api/v1/status": status})
+	canned, err := json.Marshal(map[string]any{"/api/v1/packages": packages, "/api/v1/status": status, "/api/v1/auth/session": adminSession})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -939,7 +949,8 @@ func TestWebFleetFiltersAndBadges(t *testing.T) {
 		return map[string]any{"version": version, "metadata": md}
 	}
 	canned, _ := json.Marshal(map[string]any{
-		"/api/v1/status": map[string]any{"entry_count": map[string]int{"apt": 2}},
+		"/api/v1/auth/session": adminSession,
+		"/api/v1/status":       map[string]any{"entry_count": map[string]int{"apt": 2}},
 		"/api/v1/packages": map[string]any{"apt": []map[string]any{
 			{"name": "openssl", "type": "apt", "versions": []any{
 				v("1.29", "ns0", "UBUNTU-CVE-2026-1,UBUNTU-CVE-2026-2"),
@@ -1027,7 +1038,8 @@ func TestWebHostPageVersionTableAndEscaping(t *testing.T) {
 		return map[string]any{"version": version, "capture_suite": "noble", "metadata": md}
 	}
 	canned, _ := json.Marshal(map[string]any{
-		"/api/v1/status": map[string]any{"entry_count": map[string]int{"apt": 2}},
+		"/api/v1/auth/session": adminSession,
+		"/api/v1/status":       map[string]any{"entry_count": map[string]int{"apt": 2}},
 		"/api/v1/packages": map[string]any{"apt": []map[string]any{
 			{"name": "openssl", "type": "apt", "versions": []any{v("1.29", "ns0", "A,B"), v("1.30", "mail,web", "A"), v("3.12", "db01", "")}},
 			{"name": "curl", "type": "apt", "versions": []any{v("8.5", "web", "")}},

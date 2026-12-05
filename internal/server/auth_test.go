@@ -511,11 +511,22 @@ func TestTokenRoutesRequireSuperadminToken(t *testing.T) {
 		}
 	}
 
-	// The other admin reads keep their posture: a tokenless host in range
-	// still reads the audit trail.
+	// The other admin reads need no superadmin, and a token in either
+	// posture: the audit trail names hosts, which nobody unauthenticated
+	// sees, and a caller on the bodega host is no exception.
 	s := newInventoryServer(t, []string{"10.0.0.0/8"})
-	if rec := send(s, http.MethodGet, "/api/v1/audit", adminAddr, "", ""); rec.Code != http.StatusOK {
-		t.Errorf("tokenless GET /api/v1/audit in range = %d %s, want 200", rec.Code, rec.Body)
+	if rec := send(s, http.MethodGet, "/api/v1/audit", adminAddr, "", ""); rec.Code != http.StatusForbidden {
+		t.Errorf("tokenless GET /api/v1/audit in a widened range = %d %s, want 403", rec.Code, rec.Body)
+	}
+	if rec := send(s, http.MethodGet, "/api/v1/audit", adminAddr, fullToken, ""); rec.Code != http.StatusOK {
+		t.Errorf("GET /api/v1/audit in a widened range with an admin token = %d %s, want 200", rec.Code, rec.Body)
+	}
+	local := newInventoryServer(t, []string{"127.0.0.1/32"})
+	if rec := send(local, http.MethodGet, "/api/v1/audit", localAddr, "", ""); rec.Code != http.StatusForbidden {
+		t.Errorf("tokenless GET /api/v1/audit from localhost, loopback-only = %d %s, want 403", rec.Code, rec.Body)
+	}
+	if rec := send(local, http.MethodGet, "/api/v1/audit", localAddr, fullToken, ""); rec.Code != http.StatusOK {
+		t.Errorf("GET /api/v1/audit from localhost with an admin token = %d %s, want 200", rec.Code, rec.Body)
 	}
 }
 
@@ -638,7 +649,9 @@ func TestEveryAPIRouteHasAChosenScope(t *testing.T) {
 		"DELETE /api/v1/tokens/{id}":                               audit.ScopeSuperadmin,
 		"GET /api/v1/profiles/{name}/pins":                         audit.ScopeAdmin,
 		"POST /api/v1/inventory/sources/{instance}/{route...}":     audit.ScopeAdmin,
+		"GET /api/v1/inventory":                                    audit.ScopeAdmin,
 		"GET /api/v1/inventory/{identity}":                         audit.ScopeAdmin,
+		"GET /api/v1/inventory/by-package/{type}/{name}":           audit.ScopeAdmin,
 		"GET /api/v1/policies":                                     audit.ScopeAdmin,
 		"POST /api/v1/policies":                                    audit.ScopeAdmin,
 		"DELETE /api/v1/policies/{id}":                             audit.ScopeAdmin,

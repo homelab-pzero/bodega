@@ -58,6 +58,8 @@ was given when its report arrived, worst first:
 
 A component whose report nothing classified (the audit sink could not answer,
 or the report predates reconciliation) reads unclassified.
+A component whose version the catalog records OSV advisories against lists
+them, read from the catalog now rather than when the report arrived.
 
 Then each source instance with its last report, and whether it is stale, and
 any component one source reports and another omits (source-disagreement).
@@ -77,6 +79,7 @@ Examples:
 				return err
 			}
 			defer done()
+			attachReportCatalog(gf, rc, os.Stderr)
 			alert, err := runInventoryReport(backgroundCtx(), os.Stdout, rc, args[0], classes, asJSON)
 			if err != nil {
 				return err
@@ -91,6 +94,19 @@ Examples:
 	c.Flags().BoolVar(&asJSON, "json", false, "Print JSON")
 	c.Flags().StringSliceVar(&classes, "class", nil, "Show only these classes (comma-separated): "+strings.Join(reconcile.Classes, ", "))
 	return c
+}
+
+// attachReportCatalog gives rc the catalog a report reads each component's
+// advisories from, as the server's reconciler has. A report without them still
+// answers the alert a scheduled job reads, so an unreachable store warns on
+// stderr rather than failing the report.
+func attachReportCatalog(gf *globalFlags, rc *reconcile.Reconciler, stderr io.Writer) {
+	store, err := loadStore(gf)
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: catalog unavailable, so no advisories are shown: %v\n", err)
+		return
+	}
+	rc.Catalog = store
 }
 
 // runInventoryReport prints one host's report and returns whether it alerts.
@@ -129,6 +145,9 @@ func runInventoryReport(ctx context.Context, w io.Writer, rc *reconcile.Reconcil
 			fmt.Fprintf(w, "      path: %s\n", strings.Join(comp.Paths, ", "))
 		}
 		fmt.Fprintf(w, "      %s\n", comp.Reason)
+		if len(comp.Advisories) > 0 {
+			fmt.Fprintf(w, "      advisories: %s\n", strings.Join(comp.Advisories, ", "))
+		}
 	}
 
 	if len(classes) == 0 || slices.Contains(classes, reconcile.ClassStale) {
@@ -222,6 +241,64 @@ func runInventoryHosts(ctx context.Context, w io.Writer, rc *reconcile.Reconcile
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", h.Identity, st.Instance, fmtInvTimePtr(st.LastReport),
 				fmtInvTimePtr(st.LastPoll), dash(st.Interval), stale, counts)
 		}
+	}
+	return tw.Flush()
+}
+
+func newInventoryByPackageCmd(gf *globalFlags) *cobra.Command {
+	var (
+		asJSON  bool
+		version string
+	)
+	c := &cobra.Command{
+		Use:   "by-package <type> <name>",
+		Short: "List the hosts whose latest report holds a package",
+		Long: `by-package answers which hosts may be running a package: every mapped host
+whose latest report from some source holds <type>/<name>, with the installed
+version, the source that reported it and when that report arrived. --version
+narrows to one version, compared as classification compares it (an apt epoch
+or an rpm epoch is ignored, a pypi name matches in any spelling).
+
+GET /api/v1/inventory/by-package/{type}/{name} returns the same records.
+
+Examples:
+  bodega inventory by-package apt openssl
+  bodega inventory by-package apt openssl --version 3.0.13-0ubuntu3.4 --json`,
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rc, done, err := openReconciler(gf)
+			if err != nil {
+				return err
+			}
+			defer done()
+			return runInventoryByPackage(backgroundCtx(), os.Stdout, rc, args[0], args[1], version, asJSON)
+		},
+	}
+	c.Flags().BoolVar(&asJSON, "json", false, "Print JSON")
+	c.Flags().StringVar(&version, "version", "", "Only hosts holding this version")
+	return c
+}
+
+func runInventoryByPackage(ctx context.Context, w io.Writer, rc *reconcile.Reconciler, typ, name, version string, asJSON bool) error {
+	hosts, err := rc.HostsRunning(ctx, typ, name, version)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return writeJSONTo(w, hosts)
+	}
+	if len(hosts) == 0 {
+		what := typ + "/" + name
+		if version != "" {
+			what += " " + version
+		}
+		fmt.Fprintf(w, "No mapped host's latest report holds %s.\n", what)
+		return nil
+	}
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "IDENTITY\tVERSION\tSOURCE\tREPORT\tREPORTED")
+	for _, h := range hosts {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n", h.Identity, dash(h.Version), h.Source, h.ReportID, fmtInvTime(h.ReportedAt))
 	}
 	return tw.Flush()
 }
