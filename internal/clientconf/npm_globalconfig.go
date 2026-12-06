@@ -62,6 +62,26 @@ func (h NpmHost) getenv(key string) string {
 	return h.Getenv(key)
 }
 
+// NpmAbsent says h runs no npm whose global npmrc a run could configure:
+// neither spelling of npm_config_globalconfig names the file and npm is not
+// on PATH. A run that names no systems skips npm there rather than refusing
+// every system over a client the host does not have. An npm on PATH whose
+// install cannot be followed is not absent: that host runs npm, and skipping
+// it would leave npm going around bodega with the run reporting success.
+// The setup script's npm_absent is the same test.
+func NpmAbsent(h NpmHost) bool {
+	if v, conflict := NpmEnv(h.Getenv, "globalconfig"); v != "" || conflict != "" {
+		return false
+	}
+	_, err := h.lookPath("npm")
+	return err != nil && !errors.Is(err, errNpmCwd)
+}
+
+// errNpmCwd marks a command the shell would run through a relative PATH
+// entry while this process cannot name the physical working directory that
+// entry hangs from: the command is installed, and where it lives is unknown.
+var errNpmCwd = errors.New("the working directory cannot be resolved")
+
 // NpmGlobalConfig is the global npmrc npm 11.20.0 loads on h. It ports
 // @npmcli/config 10.13.0 as that npm bundles it (lib/index.js), reading
 // files and links only: npm and node are never run, because a binary found
@@ -108,7 +128,11 @@ func NpmGlobalConfig(h NpmHost) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("npm's global config file cannot be found: %w; %s", err, override)
 	}
-	builtin := npmBuiltin(filepath.Join(h.Root, filepath.Dir(filepath.Dir(cli)), "npmrc"))
+	builtinPath := filepath.Join(filepath.Dir(filepath.Dir(cli)), "npmrc")
+	builtin, err := npmBuiltin(filepath.Join(h.Root, builtinPath))
+	if err != nil {
+		return "", fmt.Errorf("npm's global config file cannot be found: npm's builtin config %s exists and cannot be read (%v); %s", builtinPath, err, override)
+	}
 	if v := builtin["globalconfig"]; v != "" {
 		return h.npmPath(v)
 	}
@@ -162,19 +186,23 @@ func (h NpmHost) npmDefaultPrefix(nodeExec string) string {
 
 // npmBuiltin reads the top-level globalconfig and prefix of the builtin
 // npmrc at path, the last assignment winning as npm/ini's does. A missing
-// file is npm's ENOENT, which it ignores.
-func npmBuiltin(path string) map[string]string {
+// file is npm's ENOENT, which it ignores. Any other read error is returned:
+// the file may set globalconfig, so the prefix's npmrc would be a guess.
+func npmBuiltin(path string) (map[string]string, error) {
 	out := map[string]string{}
 	data, err := plannedfs.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return out, nil
+	}
 	if err != nil {
-		return out
+		return nil, err
 	}
 	for _, o := range NpmOptions(data) {
 		if (o.Key == "globalconfig" || o.Key == "prefix") && o.Unsure == "" && !o.Array {
 			out[o.Key] = o.Value
 		}
 	}
-	return out
+	return out, nil
 }
 
 // npmPath ports parse-field.js for a path option: trimmed, ${NAME} replaced
@@ -254,13 +282,33 @@ func npmEnvReplace(f string, lookup func(string) (string, bool)) string {
 	})
 }
 
+// lookPath searches PATH as a POSIX shell's command -v does: a relative
+// entry, the empty one included, is taken against the working directory.
+// The kernel resolves that entry from the physical directory, so the cwd is
+// made physical before joining: os.Getwd returns PWD when it names the cwd
+// through a symlink, and cleaning link/.. lexically lands in the link's
+// parent rather than the target's. Under Root there is no host working
+// directory, so relative entries are skipped there.
 func (h NpmHost) lookPath(name string) (string, error) {
 	if h.LookPath != nil {
 		return h.LookPath(name)
 	}
 	for _, dir := range filepath.SplitList(h.getenv("PATH")) {
 		if !filepath.IsAbs(dir) {
-			continue
+			if h.Root != "" {
+				continue
+			}
+			wd, err := os.Getwd()
+			if err == nil {
+				wd, err = filepath.EvalSymlinks(wd)
+			}
+			if err != nil {
+				if info, serr := os.Stat(dir + string(filepath.Separator) + name); serr == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+					return "", fmt.Errorf("%s in PATH entry %q: %w (%v)", name, dir, errNpmCwd, err)
+				}
+				continue
+			}
+			dir = filepath.Join(wd, dir)
 		}
 		p := filepath.Join(dir, name)
 		real, err := h.realpath(p)
