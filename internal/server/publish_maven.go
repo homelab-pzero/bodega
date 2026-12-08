@@ -28,7 +28,8 @@ import (
 // once sealed it takes nothing, so a second `mvn deploy` of the version is
 // refused at its first file. The seal is where the version is dated,
 // admitted, pinned and attested, because before it nobody knows which file is
-// the main artifact.
+// the main artifact. The list of files the deploy stored outlives the seal,
+// because it is what the serving route answers a published version from.
 const (
 	metaMavenDeployOpen  = "maven_deploy_open"
 	metaMavenDeployFiles = "maven_deploy_files"
@@ -266,7 +267,8 @@ func (s *Server) mavenChecksumPut(w http.ResponseWriter, r *http.Request, p stri
 	defer s.mu.Unlock()
 	pm, _ := s.store.GetPackage(ctx, typ, name)
 	idx := entryVersion(pm, mp.Version)
-	if idx < 0 || !slices.Contains(strings.Fields(pm.Versions[idx].Metadata[metaMavenDeployFiles]), base) {
+	if idx < 0 || pm.Versions[idx].Metadata[metaMavenDeployOpen] == "" ||
+		!slices.Contains(strings.Fields(pm.Versions[idx].Metadata[metaMavenDeployFiles]), base) {
 		publishError(w, typ, http.StatusConflict, fmt.Sprintf(
 			"%s checks %s, which is not a file of a deploy in progress; send the file before its checksum", p, base))
 		return
@@ -407,7 +409,6 @@ func (s *Server) mavenMetadataPut(w http.ResponseWriter, r *http.Request, mp man
 		ve.Checksum = &manifest.Checksum{Algorithm: "sha256", Value: files[0].sha256}
 		ve.PublishedAt = now.UTC().Format(time.RFC3339)
 		delete(ve.Metadata, metaMavenDeployOpen)
-		delete(ve.Metadata, metaMavenDeployFiles)
 		next.Versions[i] = ve
 		done = append(done, sealed{version: ve.Version, store: store, files: files})
 	}
@@ -491,6 +492,10 @@ func (s *Server) serveMavenPublished(w http.ResponseWriter, r *http.Request, mp 
 		http.Error(w, fmt.Sprintf("maven %s is published to this server and holds no version %s; a published name is never fetched from an upstream", name, mp.Version), http.StatusNotFound)
 		return
 	}
+	if !mavenDeployed(pm.Versions[idx], p) {
+		http.Error(w, fmt.Sprintf("maven %s %s is published to this server and its deploy did not include %s", name, mp.Version, p[strings.LastIndex(p, "/")+1:]), http.StatusNotFound)
+		return
+	}
 	store, err := s.stores.ByName(pm.Versions[idx].Storage)
 	if err != nil {
 		http.Error(w, "storage backend error", http.StatusBadGateway)
@@ -498,6 +503,24 @@ func (s *Server) serveMavenPublished(w http.ResponseWriter, r *http.Request, mp 
 	}
 	w = &cacheDirectiveWriter{ResponseWriter: w, directive: cachePrivateImmutable}
 	s.serveArtifact(w, r, store, manifest.MavenKey(p), "")
+}
+
+// mavenDeployed reports whether p is a file the version's deploy stored, or
+// one of the checksum companions bodega stored beside it. Any other object at
+// a key under the version (an upstream file cached before the name was
+// published) belongs to no publisher and is never served as the version's.
+func mavenDeployed(ve manifest.VersionEntry, p string) bool {
+	base := p[strings.LastIndex(p, "/")+1:]
+	files := strings.Fields(ve.Metadata[metaMavenDeployFiles])
+	if slices.Contains(files, base) {
+		return true
+	}
+	for _, c := range manifest.MavenChecksumCompanions {
+		if file, ok := strings.CutSuffix(base, "."+c); ok {
+			return !strings.HasSuffix(file, ".asc") && slices.Contains(files, file)
+		}
+	}
+	return false
 }
 
 // mavenMetadata is the artifact-level maven-metadata.xml.

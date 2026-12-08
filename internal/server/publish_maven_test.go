@@ -300,3 +300,59 @@ func TestMavenDeployAssemblyArchives(t *testing.T) {
 		t.Errorf("archive into a sealed version = %d; want 409", rec.Code)
 	}
 }
+
+// A published version answers for the files its deploy stored and bodega's
+// checksums of them, open or sealed. An object some other path left at a key
+// under the version, and a checksum of a signature, belong to no publisher.
+// The inventory that decides this outlives the seal, and a checksum sent for a
+// sealed version is refused without withdrawing the file it names.
+func TestMavenPublishedServesOnlyDeployedFiles(t *testing.T) {
+	s, _ := publishServer(t)
+	reqs := loadCaptured(t, "maven39")
+	stray := []string{"widget-1.0.0-javadoc.jar", "widget-1.0.0-javadoc.jar.sha1", "widget-1.0.0.jar.asc.sha1"}
+	assertServed := func(stage string) {
+		t.Helper()
+		for _, f := range []string{"widget-1.0.0.jar", "widget-1.0.0.jar.sha512", "widget-1.0.0.jar.asc", "widget-1.0.0-sources.jar.sha1"} {
+			if rec := getPath(s, mvnDeployDir+"1.0.0/"+f); rec.Code != http.StatusOK {
+				t.Errorf("%s: deployed %s = %d %s", stage, f, rec.Code, rec.Body)
+			}
+		}
+		for _, f := range stray {
+			if rec := getPath(s, mvnDeployDir+"1.0.0/"+f); rec.Code != http.StatusNotFound {
+				t.Errorf("%s: undeployed %s = %d; want 404", stage, f, rec.Code)
+			}
+		}
+	}
+	for _, c := range reqs[:9] {
+		if rec := servePublish(s, c.request(publishWriteToken)); rec.Code != http.StatusCreated {
+			t.Fatalf("%s = %d %s", c.Path, rec.Code, rec.Body)
+		}
+	}
+	asc := capturedRequest{Method: http.MethodPut, Path: mvnDeployDir + "1.0.0/widget-1.0.0.jar.asc", body: []byte("-----BEGIN PGP SIGNATURE-----\n")}
+	if rec := servePublish(s, asc.request(publishWriteToken)); rec.Code != http.StatusCreated {
+		t.Fatalf("signature = %d %s", rec.Code, rec.Body)
+	}
+	pm, _ := s.store.GetPackage(t.Context(), manifest.TypeMaven, mvnDeployName)
+	store, err := s.stores.ByName(pm.Versions[0].Storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range stray {
+		if err := store.Put(t.Context(), manifest.MavenKey("org/example/bodega/widget/1.0.0/"+f), []byte("not deployed")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertServed("open")
+	for _, c := range reqs[9:] {
+		if rec := servePublish(s, c.request(publishWriteToken)); rec.Code != http.StatusCreated {
+			t.Fatalf("%s = %d %s", c.Path, rec.Code, rec.Body)
+		}
+	}
+	assertServed("sealed")
+
+	late := capturedRequest{Method: http.MethodPut, Path: mvnDeployDir + "1.0.0/widget-1.0.0.jar.sha1", body: []byte(strings.Repeat("0", 40))}
+	if rec := servePublish(s, late.request(publishWriteToken)); rec.Code != http.StatusConflict {
+		t.Errorf("checksum for a sealed version = %d %s; want 409", rec.Code, rec.Body)
+	}
+	assertServed("after a late checksum")
+}

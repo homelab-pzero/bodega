@@ -115,3 +115,39 @@ func TestReviewF130MavenPublishedMetadataHonorsMembership(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewF130MavenCachedClassifier(t *testing.T) {
+	s, _ := publishServer(t)
+	up := newRecordingUpstream(t)
+	const file = "1.0.0/widget-1.0.0-linux-x86_64.jar"
+	jar := loadCaptured(t, "maven39")[3].body
+	sums, err := mavenFileChecksums(publishFile{data: jar})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamFiles := map[string]string{"": string(jar), ".sha1": sums["sha1"]}
+	for suffix, body := range upstreamFiles {
+		up.route("/maven2/org/example/bodega/widget/"+file+suffix, body)
+	}
+	s.cfg.MavenUpstreams = []string{up.ts.URL + "/maven2"}
+	s.cache = CacheConfig{Enabled: true}
+	addVersion(t, s, manifest.TypeMaven, mvnDeployName, manifest.VersionEntry{Version: "1.0.0", Mode: manifest.ModeProxy})
+	for _, suffix := range []string{"", ".sha1"} {
+		if rec := getPath(s, mvnDeployDir+file+suffix); rec.Code != http.StatusOK {
+			t.Fatalf("cache upstream file%s = %d %s", suffix, rec.Code, rec.Body)
+		}
+	}
+	if err := s.store.DeletePackage(t.Context(), manifest.TypeMaven, mvnDeployName); err != nil {
+		t.Fatal(err)
+	}
+	replayAll(t, s, "maven39")
+	before := len(up.paths())
+	for _, suffix := range []string{"", ".sha1"} {
+		if rec := getPath(s, mvnDeployDir+file+suffix); rec.Code != http.StatusNotFound {
+			t.Errorf("unpublished upstream file%s = %d (matches cached upstream: %t); want 404", suffix, rec.Code, rec.Body.String() == upstreamFiles[suffix])
+		}
+	}
+	if len(up.paths()) != before {
+		t.Errorf("published coordinate reached upstream: %v", up.paths()[before:])
+	}
+}
