@@ -492,8 +492,19 @@ func (s *Server) serveMavenPublished(w http.ResponseWriter, r *http.Request, mp 
 		http.Error(w, fmt.Sprintf("maven %s is published to this server and holds no version %s; a published name is never fetched from an upstream", name, mp.Version), http.StatusNotFound)
 		return
 	}
-	if !mavenDeployed(pm.Versions[idx], p) {
-		http.Error(w, fmt.Sprintf("maven %s %s is published to this server and its deploy did not include %s", name, mp.Version, p[strings.LastIndex(p, "/")+1:]), http.StatusNotFound)
+	// A version hosted before the name's first publish (built and uploaded
+	// through the catalog) carries no deploy inventory, and its stored objects
+	// are what its manifest entry declares, so they are served as the hosted
+	// route served them. A published version answers only for what its deploy
+	// stored; a proxied version under a published name answers for nothing.
+	switch ve := pm.Versions[idx]; {
+	case isPublished(ve):
+		if !mavenDeployed(ve, p) {
+			http.Error(w, fmt.Sprintf("maven %s %s is published to this server and its deploy did not include %s", name, mp.Version, p[strings.LastIndex(p, "/")+1:]), http.StatusNotFound)
+			return
+		}
+	case ve.EffectiveMode() != manifest.ModeHosted:
+		http.Error(w, fmt.Sprintf("maven %s is published to this server and %s is not hosted here; a published name is never fetched from an upstream", name, mp.Version), http.StatusNotFound)
 		return
 	}
 	store, err := s.stores.ByName(pm.Versions[idx].Storage)

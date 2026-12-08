@@ -151,3 +151,56 @@ func TestReviewF130MavenCachedClassifier(t *testing.T) {
 		t.Errorf("published coordinate reached upstream: %v", up.paths()[before:])
 	}
 }
+
+func TestReviewF130MavenPublishKeepsHostedVersions(t *testing.T) {
+	s, _ := publishServer(t)
+	up := newRecordingUpstream(t)
+	s.cfg.MavenUpstreams = []string{up.ts.URL + "/maven2"}
+	s.cache = CacheConfig{Enabled: true}
+	caps := loadCaptured(t, "maven39")
+	files := map[string][]byte{
+		"0.9.0/widget-0.9.0.jar": caps[3].body,
+		"0.9.0/widget-0.9.0.pom": []byte(strings.ReplaceAll(string(caps[0].body), "1.0.0", "0.9.0")),
+	}
+	jar := newMemoryFile("", caps[3].body)
+	addVersion(t, s, manifest.TypeMaven, mvnDeployName, manifest.VersionEntry{
+		Version: "0.9.0", Mode: manifest.ModeHosted,
+		Metadata:       map[string]string{manifest.MetaMavenExtension: "jar"},
+		Checksum:       &manifest.Checksum{Algorithm: "sha256", Value: jar.sha256},
+		ArtifactDigest: jar.sha256, ArtifactSize: jar.size,
+	})
+	for path, body := range files {
+		key := manifest.MavenKey("org/example/bodega/widget/" + path)
+		if err := s.typeStore(manifest.TypeMaven).Put(t.Context(), key, body); err != nil {
+			t.Fatal(err)
+		}
+		sums, err := mavenFileChecksums(publishFile{data: body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for comp, sum := range sums {
+			if err := s.typeStore(manifest.TypeMaven).Put(t.Context(), key+"."+comp, []byte(sum)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	assertHosted := func(stage string) {
+		t.Helper()
+		for path := range files {
+			for _, suffix := range []string{"", ".sha1", ".md5", ".sha256", ".sha512"} {
+				if rec := getPath(s, mvnDeployDir+path+suffix); rec.Code != http.StatusOK {
+					t.Errorf("%s: hosted %s%s = %d; want 200", stage, path, suffix, rec.Code)
+				}
+			}
+		}
+	}
+	assertHosted("before publish")
+	replayAll(t, s, "maven39")
+	if rec := getPath(s, mvnDeployDir+"maven-metadata.xml"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<version>0.9.0</version>") {
+		t.Fatalf("metadata lost the hosted version: %d %s", rec.Code, rec.Body)
+	}
+	assertHosted("after publish")
+	if paths := up.paths(); len(paths) != 0 {
+		t.Errorf("hosted files reached upstream: %v", paths)
+	}
+}

@@ -356,3 +356,22 @@ func TestMavenPublishedServesOnlyDeployedFiles(t *testing.T) {
 	}
 	assertServed("after a late checksum")
 }
+
+func TestMavenPublishedNameServesNoProxiedVersion(t *testing.T) {
+	s, _ := publishServer(t)
+	up := newRecordingUpstream(t)
+	s.cfg.MavenUpstreams = []string{up.ts.URL + "/maven2"}
+	s.cache = CacheConfig{Enabled: true}
+	replayAll(t, s, "maven39")
+	addVersion(t, s, manifest.TypeMaven, mvnDeployName, manifest.VersionEntry{Version: "0.8.0", Mode: manifest.ModeProxy})
+	key := manifest.MavenKey("org/example/bodega/widget/0.8.0/widget-0.8.0.jar")
+	if err := s.typeStore(manifest.TypeMaven).Put(t.Context(), key, []byte("cached from upstream")); err != nil {
+		t.Fatal(err)
+	}
+	if rec := getPath(s, mvnDeployDir+"0.8.0/widget-0.8.0.jar"); rec.Code != http.StatusNotFound {
+		t.Errorf("proxied version under a published name = %d; want 404", rec.Code)
+	}
+	if paths := up.paths(); len(paths) != 0 {
+		t.Errorf("published name reached upstream: %v", paths)
+	}
+}
