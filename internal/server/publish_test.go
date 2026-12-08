@@ -414,3 +414,87 @@ func assertPublishAdmitted(t *testing.T, s *Server, typ, name, version string, k
 		t.Errorf("version entry %+v, want hosted, published, with published_at", ve)
 	}
 }
+
+// markdownSection returns the text after the first line equal to heading, up
+// to the next heading at the same or a higher level. A line inside a fenced
+// block is never a heading, so a shell comment does not end the section.
+func markdownSection(t *testing.T, doc, heading string) string {
+	t.Helper()
+	level := strings.Index(heading, " ")
+	_, after, ok := strings.Cut("\n"+doc, "\n"+heading+"\n")
+	if !ok {
+		t.Fatalf("no %q heading", heading)
+	}
+	offset, fenced := 0, false
+	for _, line := range strings.SplitAfter(after, "\n") {
+		if strings.HasPrefix(line, "```") {
+			fenced = !fenced
+		}
+		trimmed := strings.TrimLeft(line, "#")
+		if hashes := len(line) - len(trimmed); !fenced && hashes > 0 && hashes <= level && strings.HasPrefix(trimmed, " ") {
+			return after[:offset]
+		}
+		offset += len(line)
+	}
+	return after
+}
+
+func readDoc(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", path))
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(raw)
+}
+
+func requireAll(t *testing.T, where, text string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(text, want) {
+			t.Errorf("%s does not say %q", where, want)
+		}
+	}
+}
+
+// TestPublishDocumentation holds docs/clients.md, docs/usage.md and README.md
+// to the publishing instructions an operator configures a client from: the
+// route, the client's own configuration, the scope, CI, the refusals and the
+// mutation rows.
+func TestPublishDocumentation(t *testing.T) {
+	clients := readDoc(t, "docs/clients.md")
+	for _, c := range []struct {
+		section string
+		wants   []string
+	}{
+		{"## pip", []string{"`twine upload`", "/pypi/legacy/", "`__token__`", "`write:pypi`", "`~/.pypirc`", "`TWINE_REPOSITORY_URL`", "`TWINE_PASSWORD`", "refused", "usage.md#publishing"}},
+		{"## npm", []string{"`npm publish`", "_authToken=", "`write:npm`", "never published again", "proxy-mode entry is refused", "usage.md#publishing"}},
+		{"## Maven", []string{"`mvn deploy`", "/maven/", "`distributionManagement`", "`server` in `settings.xml`", "`write:maven`", "`-SNAPSHOT`", "usage.md#publishing"}},
+		{"## Gradle", []string{"`maven-publish`", "/maven/", "`credentials`", "usage.md#publishing"}},
+	} {
+		section := markdownSection(t, clients, c.section)
+		requireAll(t, "the "+c.section+" Publishing paragraph of docs/clients.md", markdownSection(t, section, "### Publishing"), c.wants...)
+	}
+
+	usage := readDoc(t, "docs/usage.md")
+	publishing := markdownSection(t, usage, "## Publishing")
+	requireAll(t, "## Publishing in docs/usage.md", publishing,
+		"`PUT /npm/{package}`", "`POST /pypi/legacy/`", "`PUT /maven/{path}`",
+		"`write:npm`", "`write:pypi`", "`write:maven`", "`Authorization: Bearer <token>`", "HTTP Basic",
+		"`admin_permit_cidr`", "The token appears in no log line, audit row or response")
+	requireAll(t, "### npm under Publishing", markdownSection(t, publishing, "### npm"), "_authToken=${BODEGA_TOKEN}", "npm publish")
+	requireAll(t, "### PyPI under Publishing", markdownSection(t, publishing, "### PyPI"), "[distutils]", "username = __token__", "TWINE_REPOSITORY_URL=", "`sha256_digest`")
+	requireAll(t, "### Maven under Publishing", markdownSection(t, publishing, "### Maven"), "<distributionManagement>", "<servers>", "**Snapshots are not supported.**")
+	requireAll(t, "### Publishing from CI", markdownSection(t, publishing, "### Publishing from CI"), "(#ci-token-exchange)", "OIDC ID token", "`write:<type>`")
+	requireAll(t, "### Refusals under Publishing", markdownSection(t, publishing, "### Refusals"),
+		"proxy-mode entry", "`bodega pkg edit <type> <name>`", "already held", "identical bytes are refused", "`-SNAPSHOT`", "`413`", "`max_publish_bytes`", "`405`")
+	requireAll(t, "### A published name is closed to upstream", markdownSection(t, publishing, "### A published name is closed to upstream"),
+		"never merged in", "dependency confusion", "actor is `publish`")
+	requireAll(t, "### `max_publish_bytes`", markdownSection(t, publishing, "### `max_publish_bytes`"),
+		"512 MiB", "`413`", "leaves no object, no version and no admission row")
+	requireAll(t, "the age gate in docs/usage.md", usage, "A version [published to bodega](#publishing) is never held by the age gate.")
+	requireAll(t, "### Mutation endpoints in docs/usage.md", markdownSection(t, usage, "### Mutation endpoints"),
+		"| PUT    | `/npm/{package}`", "| POST   | `/pypi/legacy/`", "| PUT    | `/maven/{path}`")
+
+	requireAll(t, "README.md", readDoc(t, "README.md"), "`npm publish`, `twine upload` and `mvn deploy` publish to bodega")
+}
