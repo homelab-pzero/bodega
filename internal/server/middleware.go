@@ -987,6 +987,16 @@ func MutationAuthMiddleware(admin NetsFunc, auditDB *audit.DB, pepper string, lo
 func mutationAuth(admin NetsFunc, tokens *tokenCache, auditDB *audit.DB, pepper string, logger *slog.Logger, pushRoute func(*http.Request) bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if typ := publishTypeOf(r); typ != "" {
+				if r, ok := requirePublish(w, r, admin, tokens, auditDB, pepper, logger, typ); ok {
+					next.ServeHTTP(w, r)
+				}
+				return
+			}
+			if isPackageWrite(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			if r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isOCIRoute(r.URL.Path) {
 				if isSuperadminRoute(r.URL.Path) {
 					if !AdminPermits(admin.nets(), net.ParseIP(ClientIP(r))) {
@@ -1298,6 +1308,9 @@ func routeScope(r *http.Request) (scopes []string, pkgType string) {
 	p := r.URL.Path
 	if p == "/healthz" || strings.HasPrefix(p, authPathPrefix) || isWebShell(r) {
 		return nil, ""
+	}
+	if typ := publishTypeOf(r); typ != "" {
+		return []string{audit.ScopeWrite}, typ
 	}
 	isRead := r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isOCIRoute(p)
 	if isSuperadminRoute(p) {

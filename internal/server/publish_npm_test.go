@@ -1,0 +1,160 @@
+package server
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/ravinald/bodega/internal/manifest"
+)
+
+// npmCapturedTarball is the tarball a captured npm publish carries.
+func npmCapturedTarball(t *testing.T, c capturedRequest) []byte {
+	t.Helper()
+	var doc npmPublishDoc
+	if err := json.Unmarshal(c.body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range doc.Attachments {
+		b, err := base64.StdEncoding.DecodeString(a.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	t.Fatal("captured publish carries no attachment")
+	return nil
+}
+
+// npm 11's publish of a scoped and an unscoped package, then everything npm
+// install reads back: the packument with latest, integrity and the tarball
+// URL, the version manifest, and the tarball itself.
+func TestNpmPublishCapturedNpm11(t *testing.T) {
+	s, _ := publishServer(t)
+	s.cfg.PublicURL = "https://bodega.example"
+	reqs := replayAll(t, s, "npm11")
+	for i, name := range []string{"@bodega-test/widget", "bodega-widget"} {
+		tarball := npmCapturedTarball(t, reqs[i])
+		rec := getPath(s, "/npm/"+name)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("packument %s = %d %s", name, rec.Code, rec.Body)
+		}
+		var doc struct {
+			DistTags map[string]string `json:"dist-tags"`
+			Versions map[string]struct {
+				Dist struct {
+					Tarball   string `json:"tarball"`
+					Integrity string `json:"integrity"`
+				} `json:"dist"`
+				Dependencies map[string]string `json:"dependencies"`
+				Bin          map[string]string `json:"bin"`
+			} `json:"versions"`
+			Time map[string]string `json:"time"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		v := doc.Versions["1.0.0"]
+		wantURL := "https://bodega.example/npm/" + name + "/-/" + npmTarballFilename(name, "1.0.0")
+		if doc.DistTags["latest"] != "1.0.0" || v.Dist.Tarball != wantURL || v.Dist.Integrity != sha256SRI(string(tarball)) {
+			t.Errorf("%s packument = latest %q tarball %q integrity %q; want 1.0.0, %s, %s",
+				name, doc.DistTags["latest"], v.Dist.Tarball, v.Dist.Integrity, wantURL, sha256SRI(string(tarball)))
+		}
+		if v.Dependencies["left-pad"] != "^1.3.0" || len(v.Bin) != 1 || doc.Time["1.0.0"] == "" {
+			t.Errorf("%s 1.0.0 = deps %v bin %v time %v, want what was published", name, v.Dependencies, v.Bin, doc.Time)
+		}
+		got := getPath(s, strings.TrimPrefix(wantURL, "https://bodega.example"))
+		if got.Code != http.StatusOK || got.Body.String() != string(tarball) {
+			t.Errorf("tarball %s = %d, %d bytes; want the %d bytes published", wantURL, got.Code, got.Body.Len(), len(tarball))
+		}
+		if rec := getPath(s, "/npm/"+name+"/1.0.0"); rec.Code != http.StatusOK {
+			t.Errorf("version manifest %s/1.0.0 = %d", name, rec.Code)
+		}
+		assertPublishAdmitted(t, s, manifest.TypeNpm, name, "1.0.0", manifest.NpmTarballKey(name, "1.0.0"))
+	}
+}
+
+func TestNpmPublishSignsAttestation(t *testing.T) {
+	installAttestKey(t)
+	s, _ := publishServer(t)
+	s.loadAttestSigner()
+	replayAll(t, s, "npm11")
+	key := manifest.NpmTarballKey("bodega-widget", "1.0.0")
+	if got := envelopesFor(t, s.typeStore(manifest.TypeNpm), key); len(got) != 1 {
+		t.Fatalf("envelopes beside %s = %v, want 1", key, got)
+	}
+}
+
+func TestNpmPublishImmutable(t *testing.T) {
+	s, _ := publishServer(t)
+	c := loadCaptured(t, "npm11")[1]
+	if rec := servePublish(s, c.request(publishWriteToken)); rec.Code != http.StatusCreated {
+		t.Fatalf("first publish = %d %s", rec.Code, rec.Body)
+	}
+	rec := servePublish(s, c.request(publishWriteToken))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "immutable") {
+		t.Errorf("identical second publish = %d %s, want 409 saying the version is immutable", rec.Code, rec.Body)
+	}
+	if rows := publishAdmissions(t, s, manifest.TypeNpm, "bodega-widget", "1.0.0"); len(rows) != 1 {
+		t.Errorf("admission rows after a refused republish = %d, want 1", len(rows))
+	}
+}
+
+// A tampered tarball is refused against the integrity npm computed.
+func TestNpmPublishChecksIntegrity(t *testing.T) {
+	s, _ := publishServer(t)
+	c := loadCaptured(t, "npm11")[1]
+	var doc map[string]any
+	if err := json.Unmarshal(c.body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for k := range doc["_attachments"].(map[string]any) {
+		doc["_attachments"].(map[string]any)[k].(map[string]any)["data"] = base64.StdEncoding.EncodeToString([]byte("not the tarball npm packed"))
+		doc["_attachments"].(map[string]any)[k].(map[string]any)["length"] = 26
+	}
+	c.body, _ = json.Marshal(doc)
+	if rec := servePublish(s, c.request(publishWriteToken)); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "integrity") {
+		t.Errorf("tampered tarball = %d %s, want 400 naming integrity", rec.Code, rec.Body)
+	}
+	assertNothingPublished(t, s, manifest.TypeNpm)
+}
+
+// A name with a proxy entry is refused, naming the entry and the command.
+func TestNpmPublishRefusesProxyEntry(t *testing.T) {
+	s, _ := publishServer(t)
+	addVersion(t, s, manifest.TypeNpm, "bodega-widget", manifest.VersionEntry{Version: "0.9.0", Mode: manifest.ModeProxy})
+	rec := servePublish(s, loadCaptured(t, "npm11")[1].request(publishWriteToken))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "bodega pkg edit npm bodega-widget") {
+		t.Errorf("publish over a proxy entry = %d %s, want 409 naming bodega pkg edit", rec.Code, rec.Body)
+	}
+}
+
+// Once published, the name answers from bodega's versions alone: an upstream
+// publishing a higher version of the same name is never merged in or reached.
+func TestNpmPublishedNameNeverMergesUpstream(t *testing.T) {
+	s, _ := publishServer(t)
+	up := newRecordingUpstream(t)
+	up.route("/bodega-widget", `{"name":"bodega-widget","dist-tags":{"latest":"9.9.9"},"versions":{"9.9.9":{"name":"bodega-widget","version":"9.9.9","dist":{"tarball":"`+up.ts.URL+`/bodega-widget/-/bodega-widget-9.9.9.tgz"}}}}`)
+	up.route("/bodega-widget/-/bodega-widget-9.9.9.tgz", "upstream tarball")
+	s.cfg.NpmUpstream = up.ts.URL
+	s.cache = CacheConfig{Enabled: true}
+
+	if rec := getPath(s, "/npm/bodega-widget"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "9.9.9") {
+		t.Fatalf("before the publish the proxy serves upstream: %d %s", rec.Code, rec.Body)
+	}
+	replayAll(t, s, "npm11")
+	before := len(up.paths())
+
+	rec := getPath(s, "/npm/bodega-widget")
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "9.9.9") || !strings.Contains(rec.Body.String(), `"latest":"1.0.0"`) {
+		t.Errorf("packument after the publish = %d %s, want 1.0.0 alone", rec.Code, rec.Body)
+	}
+	if rec := getPath(s, "/npm/bodega-widget/-/bodega-widget-9.9.9.tgz"); rec.Code != http.StatusNotFound {
+		t.Errorf("upstream's tarball of a published name = %d, want 404", rec.Code)
+	}
+	if after := up.paths(); len(after) != before {
+		t.Errorf("the published name reached upstream: %v", after[before:])
+	}
+}

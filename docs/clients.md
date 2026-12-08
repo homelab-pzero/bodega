@@ -356,6 +356,12 @@ bodega audit events --type serve_fetch --pkg-type pypi --client 192.0.2.10
 - **An `http://` index with no `trusted-host`.** pip skips it.
   You see `No matching distribution found` for a package bodega holds.
 
+### Publishing
+
+`twine upload` sends to `https://bodega.example/pypi/legacy/`, with `__token__` as the username and a token holding `write` or `write:pypi` as the password, from `~/.pypirc` or `TWINE_REPOSITORY_URL`, `TWINE_USERNAME` and `TWINE_PASSWORD`.
+Each file uploads once: a wheel and an sdist of one version are two uploads, and a second upload of either is refused.
+[Publishing](usage.md#publishing) has the `.pypirc` form and the refusals.
+
 ## npm
 
 npm reads the registry from the `.npmrc` in the home of the account running it, and doctor writes the file into the home of the account running doctor.
@@ -416,6 +422,18 @@ bodega audit events --type serve_fetch --pkg-type binary --client 192.0.2.10   #
   You see the same node-gyp failure in a CI runner that works in a login shell; add `Environment=NODEJS_ORG_MIRROR=https://bodega.example/binaries/nodejs/dist` to the unit.
 - **A project `.npmrc`.** It overrides the user's file, and doctor does not read it.
   You see the project install from the registry it names, with no row.
+
+### Publishing
+
+`npm publish` reaches bodega at the same registry URL, with a token holding `write` or `write:npm` beside it in the `.npmrc` that publishes:
+
+```ini
+//bodega.example/npm/:_authToken=${BODEGA_TOKEN}
+```
+
+doctor writes no token, so add this line yourself, in a project `.npmrc` or the CI job's.
+A version bodega holds is never published again, and a name with a proxy-mode entry is refused until the entry is made hosted.
+[Publishing](usage.md#publishing) has the refusals and what a published name stops fetching.
 
 ## Go modules
 
@@ -535,6 +553,13 @@ bodega audit events --type serve_fetch --pkg-type maven --client 192.0.2.10
 - **A repository bodega's upstream list does not cover.** `mirrorOf *` sends every repository to bodega, which asks `maven_upstreams` in order.
   You see `Could not find artifact` for one that lives only in a repository the server does not list.
 
+### Publishing
+
+`mvn deploy` sends to `https://bodega.example/maven/` from the POM's `distributionManagement`, with a `server` in `settings.xml` whose `id` matches it and whose password is a token holding `write` or `write:maven`; the username can be anything.
+The `mirrorOf *` mirror above does not cover deploys, so the repository is named in both places.
+bodega takes release versions only and refuses a `-SNAPSHOT` deploy.
+[Publishing](usage.md#publishing) has both files and the refusals.
+
 ## Gradle
 
 Gradle's file comes from the same run as Maven's:
@@ -619,6 +644,11 @@ bodega audit events --type serve_fetch --pkg-type maven --client 192.0.2.10
   With a `binary_upstreams` namespace `gradle-dist` in `open` mode on `https://services.gradle.org/`, set `distributionUrl=https\://bodega.example/binaries/gradle-dist/distributions/gradle-{version}-bin.zip` in `gradle/wrapper/gradle-wrapper.properties`.
 - **Plugins from the Gradle Plugin Portal.** The init script sends them to bodega too.
   You see `Plugin [id: '...'] was not found` unless `maven_upstreams` lists `https://plugins.gradle.org/m2`.
+
+### Publishing
+
+The `maven-publish` plugin publishes to `https://bodega.example/maven/` with the token as the password of `credentials` on its repository, under the same rules as `mvn deploy`.
+See [Publishing](usage.md#publishing).
 
 ## RubyGems and Bundler
 

@@ -1268,6 +1268,21 @@ func (s *Server) registerRoutes() {
 	// Maven repository layout (Maven, Gradle, sbt: <base>/maven/)
 	m.HandleFunc("GET /maven/{path...}", s.handleMaven)
 
+	// Publishing: the write half of npm, PyPI and Maven, in each native
+	// client's protocol. Every other write method under the three prefixes is
+	// routed to a handler that names what bodega accepts, rather than the
+	// mux's bare 405, which npm and twine print with no reason.
+	m.HandleFunc("PUT /npm/{path...}", s.handleNpmPublish)
+	m.HandleFunc("POST /pypi/legacy/{$}", s.handlePypiUpload)
+	m.HandleFunc("PUT /maven/{path...}", s.handleMavenPublish)
+	for _, method := range []string{"POST", "PATCH", "DELETE"} {
+		m.HandleFunc(method+" /npm/{path...}", s.handlePublishNotAllowed)
+		m.HandleFunc(method+" /maven/{path...}", s.handlePublishNotAllowed)
+	}
+	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+		m.HandleFunc(method+" /pypi/{path...}", s.handlePublishNotAllowed)
+	}
+
 	// RubyGems registry (gem sources / Bundler source https://bodega/rubygems/)
 	m.HandleFunc("GET /rubygems/{path...}", s.handleRubygems)
 

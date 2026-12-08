@@ -59,6 +59,10 @@ func (s *Server) handleNpm(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if holdsPublished(pm) && entryVersion(pm, reqVersion) < 0 {
+			http.Error(w, fmt.Sprintf("npm %s is published to this server and holds no version %s; a published name is never fetched from an upstream", pkgName, reqVersion), http.StatusNotFound)
+			return
+		}
 		if !s.entitleGate(w, r, manifest.TypeNpm, pkgName, reqVersion) {
 			return
 		}
