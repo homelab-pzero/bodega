@@ -3274,6 +3274,8 @@ bodega policy age remove npm
 
 `min-age` takes the Go duration formats plus a plain `<N>d` for days. The action is `warn`, `block` or `ignore`. One rule per ecosystem; `set` overwrites.
 
+A version [published to bodega](#publishing) is never held by the age gate. The gate measures how long the public has had to inspect a release before bodega serves it, and a published version has no public release to date: its `published_at` is the moment of the publish, and looking its name up on the public registry would date someone else's package. The admission row records the age check as `not_evaluated` with the publisher named, and the write-scoped token is the authorization that takes the gate's place.
+
 Coverage is the set of registry types with an upstream endpoint that carries a publish timestamp:
 
 | Type     | Source                                                                                                                                         |
@@ -5487,7 +5489,7 @@ A helm entry naming a classic chart (`redis`) keeps its meaning and does not rea
 }
 ```
 
-- **classifiers**: the classified files fetched beside the main artifact and POM. A Maven version publishes any number of them (`sources`, `javadoc`, a native build per platform) and no index lists them, so only the ones named here are cataloged. A classifier names a jar; `<classifier>@aar` or `<classifier>@war` names another extension, as Gradle writes it. Import refuses a classifier no repository path can carry.
+- **classifiers**: the classified files fetched beside the main artifact and POM. A Maven version publishes any number of them (`sources`, `javadoc`, a native build per platform) and no index lists them, so only the ones named here are cataloged. A classifier names a jar; `<classifier>@<extension>` names another extension, as Gradle writes it: `bin@zip`, `bin@tar.gz`, `linux-x86_64@exe`. A checksum or signature extension (`sha1`, `md5`, `sha256`, `sha512`, `asc`) is a companion of a file, not a classifier, and is refused. Import refuses a classifier no repository path can carry.
 
 The fetch records two keys under `metadata`: `maven_extension`, the main artifact's extension as the POM's `<packaging>` decides it (`jar`, `war`, `aar`, or `pom` for a BOM or parent that publishes its POM alone), and `maven_module`, `true` when the upstream published Gradle module metadata beside the POM. Both are bodega's to write; an edit changes which files the next upload and delete name.
 
@@ -7901,7 +7903,7 @@ Every token carries one or more scopes. `read` and `write` may be narrowed to pa
 | Scope        | Reaches                                                                                                                                                                                                                                                                                                                                     |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `read`       | Every `GET` and `HEAD` that is not an admin route: the package routes (`/apt/`, `/pypi/`, `/npm/`, `/go/` and the rest), the `/api/v1/packages` reads, `/client/`, status, metrics, git clone                                                                                                                                               |
-| `write`      | `POST /api/v1/packages/{type}`, `POST /api/v1/packages/import`, `DELETE /api/v1/packages/{type}/{name}`, the hide and freeze toggles, and `POST /api/v1/overrides` (requesting an override)                                                                                                                                                 |
+| `write`      | `POST /api/v1/packages/{type}`, `POST /api/v1/packages/import`, `DELETE /api/v1/packages/{type}/{name}`, the hide and freeze toggles, `POST /api/v1/overrides` (requesting an override), and the [publish routes](#publishing) `PUT /npm/{package}`, `POST /pypi/legacy/` and `PUT /maven/{path}`                                                                                                                                                 |
 | `admin`      | `/api/v1/policies`, read and write; `GET` on `/api/v1/audit`, `/api/v1/config`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}` and `/api/v1/profiles/{name}/pins`, which take no write; `GET /api/v1/overrides` and `GET /api/v1/queue`; the `_origin` metadata key on the package reads |
 | `approve`    | `POST /api/v1/overrides/{id}/approve` and `/reject`, `POST /api/v1/queue/{id}/approve` and `/dismiss`; `GET /api/v1/overrides` and `GET /api/v1/queue`                                                                                                                                                                                      |
 | `superadmin` | `/api/v1/tokens`: minting, listing and revoking tokens                                                                                                                                                                                                                                                                                      |
@@ -8147,6 +8149,146 @@ Both are approver routes, so they also need the engineer's address inside `admin
 
 ---
 
+## Publishing
+
+`npm publish`, `twine upload` and `mvn deploy` (and Gradle's `maven-publish`) publish to bodega with nothing changed but the repository URL and a token. Each route speaks the protocol its client already uses:
+
+| Type  | Route                | Client                               | Takes                                                                                                           |
+| ----- | -------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| npm   | `PUT /npm/{package}` | `npm publish` (npm 10 and 11)        | The publish document: one version, its tarball base64 under `_attachments`, scoped and unscoped names           |
+| pypi  | `POST /pypi/legacy/` | `twine upload`                       | The `:action=file_upload` multipart form, one wheel or sdist per request                                        |
+| maven | `PUT /maven/{path}`  | `mvn deploy`, Gradle `maven-publish` | Each file of the version (artifact, POM, Gradle module, classified jars), their checksums, `maven-metadata.xml` |
+
+A published version is hosted: bodega stores the bytes under the key it derives for the type, pins their sha256 to an admission row, signs an attestation for it as it does for any pinned digest, and records `published_at` as the time of the publish. The packument, the PEP 503 page and its JSON form, and `maven-metadata.xml` then list it, so `npm install`, `pip install` and `mvn dependency:get` install it from the same server. bodega generates `maven-metadata.xml` from the versions it holds. The copy Maven uploads at the end of a deploy is read and dropped, because Maven merges in whatever the server returned before the upload, and that list is not bodega's to publish.
+
+### Who can publish
+
+A publish needs a token holding `write`, or `write` narrowed to the type (`write:npm`, `write:pypi`, `write:maven`), and an address inside `admin_permit_cidr`. Both are checked through the same token cache and the same address rule as the [mutation endpoints](#mutation-endpoints), and both apply on a server whose `admin_permit_cidr` is still localhost alone: a tokenless publish from the bodega host would let any local process claim a package name. The token is accepted two ways, because the clients send it two ways:
+
+- `Authorization: Bearer <token>`, which npm sends from `_authToken`.
+- HTTP Basic with the token as the password and any username, which twine (`__token__`) and Maven (a `server` element in `settings.xml`) send.
+
+No credential, or one that matches no token, is `401` with `WWW-Authenticate: Basic`. A token without that type's write scope is `403` naming the scope it lacks, and an address outside `admin_permit_cidr` is `403` naming the address.
+
+`mvn deploy` and Gradle's `maven-publish` read the artifact's `maven-metadata.xml` before they upload their own, so `write` and `write:maven` also reach a `GET` or `HEAD` of `maven-metadata.xml` and its checksums under `/maven/`, as `read:maven` does.
+When bodega refuses a publish with 409, npm reads the name's packument before it reports the error, so `write` and `write:npm` also reach a `GET` or `HEAD` of `/npm/{package}`; without that read, npm reports a republish as a token forbidden by your security policy.
+That is the whole of what a write scope adds on the read routes: downloading an artifact or a tarball still needs `read`, `write:npm` or `write:pypi` reaches no Maven metadata, and `write:maven` or `write:pypi` reaches no packument. Every refusal writes a `denied` audit row. The token appears in no log line, audit row or response: a row identifies a token by its id or by a prefix of its peppered hash, as the mutation gate does.
+
+Mint one for a person or a runner with a fixed address:
+
+```bash
+bodega token generate ci-publish expiry 90d 'release pipeline' --scope read,write:npm
+bodega acl admin add 10.20.0.0/24 --comment 'CI runners'
+```
+
+### npm
+
+Point the registry at `/npm/` and give npm the token for that path in `.npmrc`:
+
+```ini
+registry=https://bodega.example.com/npm/
+//bodega.example.com/npm/:_authToken=${BODEGA_TOKEN}
+```
+
+```bash
+npm publish
+```
+
+A scoped package publishes the same way; npm writes the name as `@scope%2fname` and bodega reads it as `@scope/name`. The name has to pass npm's own rule for a new package. bodega keeps the version object npm sends, less `dist` and the readme, and serves it back in the packument, so `peerDependencies`, `peerDependenciesMeta`, `optionalDependencies`, `bundleDependencies`, `engines`, `os` and `cpu` reach the installer as they were published. `dist` is the registry's: `dist.tarball` names this server and `dist.integrity` is computed from the bytes bodega stored. `dist-tags.latest` is always the highest version held, so `npm publish --tag next` publishes the version and does not move a tag. `npm dist-tag` and `npm unpublish` are refused with `405`, and `npm deprecate`, which sends the whole packument back without a tarball, with `400`.
+
+### PyPI
+
+twine reads the repository from `~/.pypirc` or from the `TWINE_*` variables:
+
+```ini
+[distutils]
+index-servers = bodega
+
+[bodega]
+repository = https://bodega.example.com/pypi/legacy/
+username = __token__
+password = bodega_ak_...
+```
+
+```bash
+twine upload --repository bodega dist/*
+# or, in CI:
+TWINE_REPOSITORY_URL=https://bodega.example.com/pypi/legacy/ TWINE_USERNAME=__token__ TWINE_PASSWORD="$BODEGA_TOKEN" twine upload dist/*
+```
+
+bodega holds the file to the form beside it: `sha256_digest` against the bytes received, `filetype` against the extension, and `name` and `version` against the filename. A mismatch is `400` and stores nothing. twine sends each file of a release as its own request, so a version takes a wheel and then an sdist, as it does on PyPI. Each file is immutable rather than the version: a second upload of a filename bodega holds is `409`, whatever its bytes. A version that came from an upstream into the same entry takes no upload.
+
+### Maven
+
+The POM names the repository and the Maven `settings.xml` carries the token under the same `id`:
+
+```xml
+<distributionManagement>
+  <repository>
+    <id>bodega</id>
+    <url>https://bodega.example.com/maven/</url>
+  </repository>
+</distributionManagement>
+```
+
+```xml
+<settings>
+  <servers>
+    <server>
+      <id>bodega</id>
+      <username>ci</username>
+      <password>${env.BODEGA_TOKEN}</password>
+    </server>
+  </servers>
+</settings>
+```
+
+```bash
+mvn deploy
+```
+
+Gradle's `maven-publish` takes the same URL with `credentials { username = "ci"; password = System.getenv("BODEGA_TOKEN") }` on the repository.
+
+A deploy is many requests: every file, every file's checksums, then `maven-metadata.xml`. bodega computes `.sha1`, `.md5`, `.sha256` and `.sha512` for each file it stores, so Gradle finds the two Maven 3.9 does not send. Each checksum a client sends is compared with the file bodega stored; a mismatch is `400` and takes the file back out, so the deploy can send it again. The version is open from its first file until the `maven-metadata.xml` upload, which seals it. That upload is where the version is dated, admitted, pinned and attested, because only then is the main artifact known; it needs the POM to have arrived. A classified file may carry any extension the repository layout holds, so an assembly's `-bin.zip` and `-bin.tar.gz` or a CycloneDX `-cyclonedx.json` deploys beside the jar and is recorded in the version's `classifiers` as `bin@zip`, `bin@tar.gz` or `cyclonedx@json`.
+
+**Snapshots are not supported.** A path under a `-SNAPSHOT` version is refused with `400`. A published version is immutable and a SNAPSHOT is rewritten by every build, so the two cannot share a route. Deploy release versions, or keep snapshots in a repository built for them.
+
+### Publishing from CI
+
+CI needs no stored secret. A job exchanges its OIDC ID token for a short-lived bodega token through the [CI token exchange](#ci-token-exchange), with a rule granting `write:<type>`, and the publish runs from a runner whose address is in `admin_permit_cidr`. The admission row the publish writes names the ID token's issuer and subject as its identity:
+
+```yaml
+      - name: Publish
+        run: |
+          echo "//bodega.example.com/npm/:_authToken=${BODEGA_TOKEN}" >> .npmrc
+          npm publish --registry https://bodega.example.com/npm/
+```
+
+The `BODEGA_TOKEN` here is the one the exchange step in [CI token exchange](#ci-token-exchange) exports. For twine it goes in `TWINE_PASSWORD`, and for Maven in the `server` element above.
+
+### Refusals
+
+| Status | When                                                                                                                                                                                                                                                                        |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `409`  | The name has a proxy-mode entry. Its versions come from upstream, so a published one would be served beside them. The refusal names the entry and the command: `bodega pkg edit <type> <name>` to set every version's mode to `hosted`, or `bodega pkg delete` to remove it |
+| `409`  | A Maven artifact falls under a proxy-mode `<groupId>:*` entry                                                                                                                                                                                                               |
+| `409`  | The version (npm, a sealed Maven version) or the file (pypi, a file of an open Maven deploy) is already held. Published versions are immutable, and identical bytes are refused too                                                                                         |
+| `400`  | A Maven `-SNAPSHOT` path                                                                                                                                                                                                                                                    |
+| `400`  | The bytes disagree with the digest the client sent: npm's `dist.integrity` or `dist.shasum`, twine's `sha256_digest`, a Maven checksum file                                                                                                                                 |
+| `405`  | Any other write method under `/npm/`, `/pypi/` or `/maven/`. The body names what bodega accepts                                                                                                                                                                             |
+| `413`  | The request body is over `max_publish_bytes`                                                                                                                                                                                                                                |
+
+### A published name is closed to upstream
+
+A name is published into only when its entry is hosted, or when it has no entry and the publish creates a hosted one. Once an entry holds a published version, every serving route for that type answers the name from bodega's own versions: the packument, the PEP 503 page and `maven-metadata.xml` list those versions alone, and an artifact of any other version is `404` rather than fetched. With `proxy_cache_enabled` on, a public package of the same name is never merged in, which is how a dependency confusion attack would reach an internal name. A published pypi version lists and serves the files twine sent for it and nothing else: a wheel the proxy cache stored for the same name and version before the name was published stays in storage, unlisted and answered `404`. A host profile is applied as it is to any other artifact: `maven-metadata.xml` and its checksums for a published artifact the profile excludes answer `404`, and its files `403`.
+
+The per-version checks are recorded on the admission row as `not_evaluated`, with the publisher named in the detail. Each judges what an upstream registry published: the age gate dates a release on the public registry, provenance and the integrations look the name up there, and a private name matching a public one would be judged as the other package. The allow-list check passes on the token's write scope, which is the authorization this route takes in place of an allow-list rule. The row's actor is `publish` and its identity is the token's label, or `<issuer>#<subject>` for an exchanged token, so `bodega audit admissions --type npm --name <name>` separates what was published from what was fetched.
+
+### `max_publish_bytes`
+
+One request to a publish route is bounded by `max_publish_bytes` in `config.json`, `536870912` (512 MiB) when absent or `0`. A body declaring a larger `Content-Length` is refused with `413` before a byte is read, and one that crosses the limit without declaring it is refused as it crosses. An npm document counts at its base64 size, about four thirds of the tarball's. bodega reads the whole request and checks it before storing anything, so a refused, cut-short or failed upload leaves no object, no version and no admission row; the one exception is a Maven deploy that stops between files, which leaves the files it sent in an open version that a later deploy of the same version can finish.
+---
+
 ## REST API
 
 API responses are JSON, apart from the plain-text refusals the reference's introduction describes. The [API reference](../api/), published at `/api/` on the project site, renders every route with its parameters, bodies and examples, and its introduction is where a new operator starts: when to use the API, how to authenticate, what an error looks like, and a first set of requests to run. The document behind it is [`api/openapi.yaml`](../api/openapi.yaml "Download the OpenAPI document"), an OpenAPI 3.0 file you can download and hand to a client generator.
@@ -8282,15 +8424,18 @@ The package route carries the client configuration for the package beside the ma
 
 ### Mutation endpoints
 
-| Method | Path                                              | Description                                                  |
-| ------ | ------------------------------------------------- | ------------------------------------------------------------ |
-| POST   | `/api/v1/packages/{type}`                         | Create a new entry (JSON body)                               |
-| POST   | `/api/v1/packages/import[?merge=true]`            | Import many entries across types (JSON array or NDJSON body) |
-| DELETE | `/api/v1/packages/{type}/{name}`                  | Delete an entry                                              |
-| PATCH  | `/api/v1/packages/{type}/{name}/hide`             | Toggle hidden (all versions)                                 |
-| PATCH  | `/api/v1/packages/{type}/{name}/hide/{version}`   | Toggle hidden (specific version)                             |
-| PATCH  | `/api/v1/packages/{type}/{name}/freeze`           | Toggle frozen (all versions)                                 |
-| PATCH  | `/api/v1/packages/{type}/{name}/freeze/{version}` | Toggle frozen (specific version)                             |
+| Method | Path                                              | Description                                                    |
+| ------ | ------------------------------------------------- | -------------------------------------------------------------- |
+| POST   | `/api/v1/packages/{type}`                         | Create a new entry (JSON body)                                 |
+| POST   | `/api/v1/packages/import[?merge=true]`            | Import many entries across types (JSON array or NDJSON body)   |
+| DELETE | `/api/v1/packages/{type}/{name}`                  | Delete an entry                                                |
+| PATCH  | `/api/v1/packages/{type}/{name}/hide`             | Toggle hidden (all versions)                                   |
+| PATCH  | `/api/v1/packages/{type}/{name}/hide/{version}`   | Toggle hidden (specific version)                               |
+| PATCH  | `/api/v1/packages/{type}/{name}/freeze`           | Toggle frozen (all versions)                                   |
+| PATCH  | `/api/v1/packages/{type}/{name}/freeze/{version}` | Toggle frozen (specific version)                               |
+| PUT    | `/npm/{package}`                                  | Publish an npm version ([Publishing](#publishing))             |
+| POST   | `/pypi/legacy/`                                   | Upload a wheel or sdist with twine ([Publishing](#publishing)) |
+| PUT    | `/maven/{path}`                                   | Deploy a Maven file ([Publishing](#publishing))                |
 
 #### `POST /api/v1/packages/import`
 

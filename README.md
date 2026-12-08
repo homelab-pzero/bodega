@@ -19,6 +19,7 @@ Every package is a manifest: a name, a type, and the versions you allow. bodega 
 Every package your hosts install passes through bodega, which gives it a few jobs:
 
 - **Serves native protocols.** Clients point at bodega and change nothing else about how they install.
+- **Takes your own packages.** `npm publish`, `twine upload` and `mvn deploy` publish to bodega with a write-scoped token, and a published name is served from bodega alone, never merged with a public package of the same name.
 - **Admits versions by policy.** A version can be held back by its publish age, an OSV advisory or malware record, failed upstream provenance, a source allow-list, a name close to a popular package, or an external feed such as a malware list. An operator can lift a block, but only with a second approver and only for a limited time.
 - **Signs what it generates.** The apt and FreeBSD repositories bodega builds are signed with its own keys, and it can attest the artifacts it stores.
 - **Knows who fetched what.** Tokens, OIDC sign-in, and network bindings tie each request to a host or a person, and scopes separate reading, writing, administration, approvals, and token management.

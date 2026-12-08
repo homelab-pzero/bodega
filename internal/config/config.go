@@ -83,6 +83,12 @@ const (
 	// upstream timeout times upstream bandwidth: about 11 GB at 1 Gbps.
 	DefaultSpoolMaxArtifactBytes int64 = 8 << 30
 
+	// DefaultMaxPublishBytes bounds one request to a publish route: an npm
+	// publish document, a twine upload or one file of a Maven deploy. A
+	// publish is held in full before anything is stored, so this is the
+	// memory or spool one CI job can claim, not a cap on the registry.
+	DefaultMaxPublishBytes int64 = 512 << 20
+
 	// DefaultSpoolMaxTotalBytes is the byte budget shared by every in-flight
 	// spool. Bytes rather than a fetch count because bytes are what runs the
 	// filesystem out: eight concurrent fetches is 8 MB or 64 GB depending on
@@ -254,6 +260,10 @@ type Config struct {
 	SpoolDir              string `json:"spool_dir,omitempty"`
 	SpoolMaxArtifactBytes int64  `json:"spool_max_artifact_bytes,omitempty"`
 	SpoolMaxTotalBytes    int64  `json:"spool_max_total_bytes,omitempty"`
+
+	// MaxPublishBytes bounds one request to the npm, PyPI and Maven publish
+	// routes, in bytes. 0 means DefaultMaxPublishBytes.
+	MaxPublishBytes int64 `json:"max_publish_bytes,omitempty"`
 
 	// TrustedProxies names the peers whose X-Real-IP, X-Forwarded-For and
 	// X-Forwarded-Proto bodega will believe. It is deliberately tri-state and
@@ -2082,6 +2092,10 @@ func Load(manifestDir, flagBucket, flagRegion, flagBuildRoot string, localConfig
 	}
 	if err := validatePrivateUpstreamHosts(cfg.PrivateUpstreamHosts); err != nil {
 		return nil, err
+	}
+
+	if cfg.MaxPublishBytes < 0 {
+		return nil, fmt.Errorf("max_publish_bytes must not be negative (got %d); write 0 or leave it out for the default of %d", cfg.MaxPublishBytes, DefaultMaxPublishBytes)
 	}
 
 	// Proxy spool ceilings.
