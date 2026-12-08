@@ -1414,7 +1414,7 @@ bodega token create web-01 --scope inventory                             # a hos
 
 `create` is an alias for `generate`. `--scope` is required and says what the token may do: one or more of `read`, `write`, `admin`, `approve` and `superadmin`, with `read` and `write` optionally narrowed to package types (`write:npm,pypi`), or `inventory` alone. Repeat the flag or separate scopes with commas. There is no default, so no token is minted for everything because a flag was left off. No scope includes another: `admin` does not include `read`, so a token minted with `--scope admin` alone cannot read packages or load the web page, and `generate` says so on the line after `Scope:`. Mint `--scope read,admin` for an operator who also browses. See [Token scopes](#token-scopes) for what each one reaches.
 
-On first run, a pepper file is auto-generated at `/etc/bodega/pepper` (or `~/.config/bodega/pepper`), mode `0640` owned by root in the group the service runs in, or `0600` where the host names no service account. This pepper is combined with the token before hashing, so the stored hash alone cannot be used to forge tokens.
+On first run, a pepper file is auto-generated at `/etc/bodega/pepper` (or `~/.config/bodega/pepper`), mode `0640` owned by root in the group the service runs in, or `0600` where the host names no service account. This pepper is combined with the token before hashing, so the stored hash alone cannot be used to forge tokens. `bodega token pepper` creates it the same way without minting a token, and leaves a pepper already in force unchanged, so an install can create and back it up before any credential exists.
 
 ### `bodega token list`
 
