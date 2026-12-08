@@ -158,3 +158,58 @@ func TestNpmPublishedNameNeverMergesUpstream(t *testing.T) {
 		t.Errorf("the published name reached upstream: %v", after[before:])
 	}
 }
+
+// The version object npm sends is what the installer reads back, so the
+// members bodega does not model survive the publish as sent, and the members
+// the registry owns are bodega's: dist names this server and the stored
+// bytes, and the readme stays out of the version.
+func TestNpmPublishKeepsVersionManifest(t *testing.T) {
+	s, _ := publishServer(t)
+	c := loadCaptured(t, "npm11")[1]
+	var doc map[string]any
+	if err := json.Unmarshal(c.body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	v := doc["versions"].(map[string]any)["1.0.0"].(map[string]any)
+	v["peerDependencies"] = map[string]string{"host-framework": "^2.0.0", "optional-host": "*"}
+	v["peerDependenciesMeta"] = map[string]any{"optional-host": map[string]bool{"optional": true}}
+	v["engines"] = map[string]string{"node": ">=20"}
+	v["os"] = []string{"linux"}
+	v["dist"].(map[string]any)["tarball"] = "https://elsewhere.example/evil.tgz"
+	var err error
+	if c.body, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
+	}
+	if rec := servePublish(s, c.request(publishWriteToken)); rec.Code != http.StatusCreated {
+		t.Fatalf("publish = %d %s", rec.Code, rec.Body)
+	}
+	for _, p := range []string{"/npm/bodega-widget/1.0.0", "/npm/bodega-widget"} {
+		rec := getPath(s, p)
+		var got map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("%s: %v %s", p, err, rec.Body)
+		}
+		if p == "/npm/bodega-widget" {
+			got = got["versions"].(map[string]any)["1.0.0"].(map[string]any)
+		}
+		meta, _ := got["peerDependenciesMeta"].(map[string]any)
+		if opt, _ := meta["optional-host"].(map[string]any); opt["optional"] != true {
+			t.Errorf("%s lost peerDependenciesMeta: %v", p, got)
+		}
+		for _, k := range []string{"peerDependencies", "engines", "os", "dependencies", "bin", "main"} {
+			if got[k] == nil {
+				t.Errorf("%s lost %s: %v", p, k, got)
+			}
+		}
+		if _, ok := got["readme"]; ok {
+			t.Errorf("%s carries the readme in the version object", p)
+		}
+		dist := got["dist"].(map[string]any)
+		if tb, _ := dist["tarball"].(string); !strings.HasSuffix(tb, "/npm/bodega-widget/-/bodega-widget-1.0.0.tgz") {
+			t.Errorf("%s dist.tarball = %q; want this server's", p, tb)
+		}
+		if dist["integrity"] == nil {
+			t.Errorf("%s dist has no integrity: %v", p, dist)
+		}
+	}
+}

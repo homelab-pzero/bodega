@@ -85,7 +85,7 @@ func classifyMavenFile(p string, mp manifest.MavenPath) (mavenDeployFile, string
 		c += "@" + mp.Extension
 	}
 	if _, _, err := manifest.ParseMavenClassifier(c); err != nil {
-		return f, fmt.Sprintf("%s: bodega takes classified files that are jar, aar or war; %v", f.basename, err)
+		return f, fmt.Sprintf("%s is not a classified file bodega can record: %v", f.basename, err)
 	}
 	f.classifier = c
 	return f, ""
@@ -449,6 +449,14 @@ func (s *Server) serveMavenPublished(w http.ResponseWriter, r *http.Request, mp 
 		noSharedCache(w)
 		if mp.Version != "" {
 			http.NotFound(w, r)
+			return
+		}
+		// Membership first, as the proxied metadata route judges it, and with
+		// its 404: the version filter below assumes the name is a member and
+		// lets every version of a non-member through. Only the artifact
+		// reading counts, because the document is that artifact's versions;
+		// a profile admitting the path's groupId reading admits no artifact.
+		if !s.entitleGateAnswering(w, r, manifest.TypeMaven, name, "", http.StatusNotFound) {
 			return
 		}
 		body := mavenPublishedMetadata(pm, profileVersionFilter(s.profileFor(r), manifest.TypeMaven, name))

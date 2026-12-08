@@ -3,10 +3,16 @@ package server
 import (
 	"crypto/sha1" //nolint:gosec // G505: Maven's own checksum, compared in the test.
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/manifest"
 )
 
@@ -158,5 +164,139 @@ func TestMavenPublishedNameNeverMergesUpstream(t *testing.T) {
 	}
 	if after := up.paths(); len(after) != before {
 		t.Errorf("the published coordinate reached upstream: %v", after[before:])
+	}
+}
+
+// capturedRead is one GET or HEAD a capture recorded, after the given number
+// of captured writes.
+type capturedRead struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	After  int    `json:"after"`
+}
+
+func loadCapturedReads(t *testing.T, client string) []capturedRead {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(publishCapturedDir, client, "reads.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []capturedRead
+	for line := range strings.Lines(string(raw)) {
+		var c capturedRead
+		if err := json.Unmarshal([]byte(line), &c); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, c)
+	}
+	if len(out) == 0 {
+		t.Fatalf("%s recorded no reads; Maven reads maven-metadata.xml during every deploy", client)
+	}
+	return out
+}
+
+// Maven's whole deploy, its metadata read in the place Maven makes it, with a
+// token that holds write alone: what the docs tell CI to mint. The read is
+// reachable on the deploy's own write scope, and only that read: the same
+// token still cannot download an artifact, and another type's write scope
+// does not reach Maven metadata at all.
+func TestMavenDeployNativeReadsWithWriteOnlyToken(t *testing.T) {
+	writes := loadCaptured(t, "maven39")
+	reads := loadCapturedReads(t, "maven39")
+	for _, scope := range []string{"write", "write:maven"} {
+		t.Run(scope, func(t *testing.T) {
+			s, _ := publishServer(t)
+			const token = "bodega_ak_mavenwriteonly" //nolint:gosec // G101: fixture credential for the isolated test database.
+			if err := s.auditDB.InsertScopedToken(t.Context(), "tok-mvn", "mvn-ci", audit.HashToken(token, s.pepper), "", scope, "test", nil); err != nil {
+				t.Fatal(err)
+			}
+			read := func(c capturedRead) {
+				req := httptest.NewRequest(c.Method, c.Path, nil)
+				req.RemoteAddr = "127.0.0.1:40000"
+				req.SetBasicAuth("ci", token)
+				if rec := servePublish(s, req); rec.Code != http.StatusOK && rec.Code != http.StatusNotFound {
+					t.Fatalf("%s %s during deploy = %d %s; want 200 or 404", c.Method, c.Path, rec.Code, rec.Body)
+				}
+			}
+			for i, w := range writes {
+				for _, c := range reads {
+					if c.After == i {
+						read(c)
+					}
+				}
+				if rec := servePublish(s, w.request(token)); rec.Code != http.StatusCreated {
+					t.Fatalf("%s %s = %d %s", w.Method, w.Path, rec.Code, rec.Body)
+				}
+			}
+			for _, c := range reads {
+				read(c)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, mvnDeployDir+"1.0.0/widget-1.0.0.jar", nil)
+			req.RemoteAddr = "127.0.0.1:40000"
+			req.SetBasicAuth("ci", token)
+			if rec := servePublish(s, req); rec.Code != http.StatusForbidden {
+				t.Errorf("artifact download with %s = %d; want 403, a write token reads metadata only", scope, rec.Code)
+			}
+		})
+	}
+	t.Run("write:npm", func(t *testing.T) {
+		s, _ := publishServer(t)
+		req := httptest.NewRequest(http.MethodGet, mvnDeployDir+"maven-metadata.xml", nil)
+		req.RemoteAddr = "127.0.0.1:40000"
+		req.SetBasicAuth("ci", publishNpmToken)
+		if rec := servePublish(s, req); rec.Code != http.StatusForbidden {
+			t.Errorf("maven metadata with write:npm = %d %s; want 403", rec.Code, rec.Body)
+		}
+	})
+}
+
+// An assembly attaches archives beside the jar. Each is recorded as a
+// classifier, checked against the checksum Maven sends, sealed with the
+// version, served with its companions, and withdrawn on a wrong checksum like
+// any other file.
+func TestMavenDeployAssemblyArchives(t *testing.T) {
+	s, _ := publishServer(t)
+	caps := loadCaptured(t, "maven39")
+	put := func(c capturedRequest, path string, body []byte) *httptest.ResponseRecorder {
+		c.Path, c.body = path, body
+		return servePublish(s, c.request(publishWriteToken))
+	}
+	archive := []byte("assembly archive bytes")
+	sum := sha1.Sum(archive) //nolint:gosec // G401: Maven's checksum.
+	for i, c := range caps {
+		if strings.HasSuffix(c.Path, "/maven-metadata.xml") {
+			for _, f := range []string{"widget-1.0.0-bin.zip", "widget-1.0.0-bin.tar.gz"} {
+				if rec := put(caps[4], mvnDeployDir+"1.0.0/"+f, archive); rec.Code != http.StatusCreated {
+					t.Fatalf("%s = %d %s", f, rec.Code, rec.Body)
+				}
+			}
+			if rec := put(caps[5], mvnDeployDir+"1.0.0/widget-1.0.0-bin.zip.sha1", []byte(hex.EncodeToString(sum[:]))); rec.Code != http.StatusCreated {
+				t.Fatalf("bin.zip.sha1 = %d %s", rec.Code, rec.Body)
+			}
+			if rec := put(caps[5], mvnDeployDir+"1.0.0/widget-1.0.0-bin.tar.gz.sha1", []byte(strings.Repeat("0", 40))); rec.Code != http.StatusBadRequest {
+				t.Fatalf("wrong bin.tar.gz.sha1 = %d %s; want 400", rec.Code, rec.Body)
+			}
+		}
+		if rec := servePublish(s, caps[i].request(publishWriteToken)); rec.Code != http.StatusCreated {
+			t.Fatalf("%s = %d %s", c.Path, rec.Code, rec.Body)
+		}
+	}
+	pm, _ := s.store.GetPackage(t.Context(), manifest.TypeMaven, mvnDeployName)
+	if idx := entryVersion(pm, "1.0.0"); idx < 0 || !slices.Contains(pm.Versions[idx].Classifiers, "bin@zip") ||
+		slices.Contains(pm.Versions[idx].Classifiers, "bin@tar.gz") {
+		t.Fatalf("sealed version = %+v; want bin@zip recorded and the withdrawn bin@tar.gz gone", pm)
+	}
+	if rec := getPath(s, mvnDeployDir+"1.0.0/widget-1.0.0-bin.zip"); rec.Code != http.StatusOK || rec.Body.String() != string(archive) {
+		t.Errorf("bin.zip = %d %q", rec.Code, rec.Body)
+	}
+	if rec := getPath(s, mvnDeployDir+"1.0.0/widget-1.0.0-bin.zip.sha1"); rec.Body.String() != hex.EncodeToString(sum[:]) {
+		t.Errorf("bin.zip.sha1 = %d %q", rec.Code, rec.Body)
+	}
+	if rec := getPath(s, mvnDeployDir+"1.0.0/widget-1.0.0-bin.tar.gz"); rec.Code != http.StatusNotFound {
+		t.Errorf("withdrawn bin.tar.gz = %d; want 404", rec.Code)
+	}
+	if rec := put(caps[4], mvnDeployDir+"1.0.0/widget-1.0.0-bin.tar.gz", archive); rec.Code != http.StatusConflict {
+		t.Errorf("archive into a sealed version = %d; want 409", rec.Code)
 	}
 }

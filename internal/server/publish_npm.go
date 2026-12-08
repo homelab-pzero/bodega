@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,18 +72,28 @@ func (s *Server) handleNpmPublish(w http.ResponseWriter, r *http.Request) {
 	if !s.limitPublishBody(w, r, typ) {
 		return
 	}
-	var doc npmPublishDoc
-	if err := json.NewDecoder(r.Body).Decode(&doc); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
 		if isTooLarge(err) {
 			s.refuseTooLarge(w, r, typ)
 			return
 		}
+		publishError(w, typ, http.StatusBadRequest, "the body could not be read: "+err.Error())
+		return
+	}
+	var doc npmPublishDoc
+	if err := json.Unmarshal(body, &doc); err != nil {
 		publishError(w, typ, http.StatusBadRequest, "the body is not the JSON document npm publish sends: "+err.Error())
 		return
 	}
 	version, ve, data, msg := checkNpmPublish(name, doc)
 	if msg != "" {
 		publishError(w, typ, http.StatusBadRequest, msg)
+		return
+	}
+	versionManifest, err := npmStoredVersionManifest(body, version)
+	if err != nil {
+		publishError(w, typ, http.StatusBadRequest, "versions["+strconv.Quote(version)+"] is not a JSON object: "+err.Error())
 		return
 	}
 
@@ -122,6 +134,7 @@ func (s *Server) handleNpmPublish(w http.ResponseWriter, r *http.Request) {
 	entry.Description = ve.Description
 	entry.Dependencies = npmDependencies(ve.Dependencies)
 	entry.NpmBin = npmBinMap(name, ve.Bin)
+	entry.NpmVersionManifest = versionManifest
 	next.Versions = append(next.Versions, entry)
 
 	if err := s.storeEntry(ctx, store, next, []publishFile{file}); err != nil {
@@ -216,4 +229,26 @@ func npmBinMap(name string, raw json.RawMessage) map[string]string {
 		return map[string]string{path.Base(name): one}
 	}
 	return nil
+}
+
+// npmRegistryOwned are the members of a published version object that the
+// registry writes rather than the publisher: dist names bodega's tarball URL
+// and digests, and the readme is a document, not install metadata.
+var npmRegistryOwned = []string{"dist", "readme", "readmeFilename"}
+
+// npmStoredVersionManifest returns the version object a publish document
+// carries for version, with the registry-owned members removed and every
+// other member kept as the client sent it.
+func npmStoredVersionManifest(body []byte, version string) (json.RawMessage, error) {
+	var doc struct {
+		Versions map[string]map[string]json.RawMessage `json:"versions"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+	v := doc.Versions[version]
+	for _, k := range npmRegistryOwned {
+		delete(v, k)
+	}
+	return json.Marshal(v)
 }

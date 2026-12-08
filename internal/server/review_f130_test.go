@@ -1,0 +1,117 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/ravinald/bodega/internal/audit"
+	"github.com/ravinald/bodega/internal/manifest"
+)
+
+func TestReviewF130NpmInstallerMetadata(t *testing.T) {
+	s, _ := publishServer(t)
+	c := loadCaptured(t, "npm11")[1]
+	var doc map[string]any
+	if err := json.Unmarshal(c.body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	v := doc["versions"].(map[string]any)["1.0.0"].(map[string]any)
+	v["peerDependencies"] = map[string]string{"host-framework": "^2.0.0"}
+	v["optionalDependencies"] = map[string]string{"platform-runtime": "^1.0.0"}
+	var err error
+	c.body, err = json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := servePublish(s, c.request(publishWriteToken)); rec.Code != http.StatusCreated {
+		t.Fatalf("publish = %d %s", rec.Code, rec.Body)
+	}
+	rec := getPath(s, "/npm/bodega-widget/1.0.0")
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"peerDependencies", "optionalDependencies"} {
+		if len(got[field]) == 0 {
+			t.Errorf("published version manifest lost %s: %s", field, rec.Body)
+		}
+	}
+}
+
+func TestReviewF130PypiCachedPlatformWheel(t *testing.T) {
+	s, _ := publishServer(t)
+	up := newRecordingUpstream(t)
+	const filename = "bodega_widget-1.0.0-cp313-cp313-win_amd64.whl"
+	up.route("/simple/bodega-widget/", `<a href="`+up.ts.URL+`/files/`+filename+`">`+filename+`</a>`)
+	up.route("/files/"+filename, "upstream platform wheel")
+	s.cfg.PypiUpstream = up.ts.URL
+	s.cache = CacheConfig{Enabled: true}
+	addVersion(t, s, manifest.TypePypi, "bodega-widget", manifest.VersionEntry{Version: "1.0.0", Mode: manifest.ModeProxy})
+	if rec := getPath(s, "/pypi/wheels/"+filename); rec.Code != http.StatusOK {
+		t.Fatalf("cache upstream wheel = %d %s", rec.Code, rec.Body)
+	}
+	if err := s.store.DeletePackage(t.Context(), manifest.TypePypi, "bodega-widget"); err != nil {
+		t.Fatal(err)
+	}
+	replayAll(t, s, "twine6")
+	for _, accept := range []string{"text/html", pypiSimpleJSON} {
+		rec := getPath(s, "/pypi/simple/bodega-widget/", "Accept", accept)
+		if strings.Contains(rec.Body.String(), filename) {
+			t.Errorf("published %s index lists the upstream platform wheel: %s", accept, rec.Body)
+		}
+	}
+	if rec := getPath(s, "/pypi/wheels/"+filename); rec.Code != http.StatusNotFound {
+		t.Errorf("unpublished upstream file = %d %s; want 404", rec.Code, rec.Body)
+	}
+}
+
+func TestReviewF130MavenAssemblyClassifier(t *testing.T) {
+	s, _ := publishServer(t)
+	c := loadCaptured(t, "maven39")[4]
+	c.Path = mvnDeployDir + "1.0.0/widget-1.0.0-bin.zip"
+	if rec := servePublish(s, c.request(publishWriteToken)); rec.Code != http.StatusCreated {
+		t.Fatalf("deploy attached zip = %d %s; want 201", rec.Code, rec.Body)
+	}
+}
+
+func TestReviewF130MavenWriteOnlyDeployRead(t *testing.T) {
+	for _, scope := range []string{"write", "write:maven"} {
+		t.Run(scope, func(t *testing.T) {
+			s, _ := publishServer(t)
+			const token = "review-maven-write" //nolint:gosec // G101: fixture credential for the isolated test database.
+			if err := s.auditDB.InsertScopedToken(t.Context(), "pure-write", "publisher", audit.HashToken(token, s.pepper), "", scope, "test", nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range loadCaptured(t, "maven39")[:9] {
+				if rec := servePublish(s, c.request(token)); rec.Code != http.StatusCreated {
+					t.Fatalf("deploy file = %d %s", rec.Code, rec.Body)
+				}
+			}
+			req := httptest.NewRequest(http.MethodGet, mvnDeployDir+"maven-metadata.xml", nil)
+			req.RemoteAddr = "127.0.0.1:40000"
+			req.SetBasicAuth("ci", token)
+			if rec := servePublish(s, req); rec.Code != http.StatusOK && rec.Code != http.StatusNotFound {
+				t.Fatalf("Maven's metadata GET during deploy = %d %s; want 200 or 404", rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
+func TestReviewF130MavenPublishedMetadataHonorsMembership(t *testing.T) {
+	s, _ := publishServer(t)
+	replayAll(t, s, "maven39")
+	f := bindProfile(t, s, "restricted", "ci01",
+		[]audit.ProfileTypeRule{closedRule(manifest.TypeMaven, audit.VersionFloating, audit.ExpansionBlock)},
+		[]audit.ProfileEntry{{Type: manifest.TypeMaven, Name: "org.other:allowed"}})
+	if status, _ := f.get(t, mvnDeployDir+"1.0.0/widget-1.0.0.jar"); status != http.StatusForbidden {
+		t.Fatalf("excluded artifact = %d; want 403", status)
+	}
+	for _, suffix := range []string{"", ".sha1"} {
+		if status, body := f.get(t, mvnDeployDir+"maven-metadata.xml"+suffix); status != http.StatusNotFound {
+			t.Errorf("excluded metadata%s = %d %s; want 404", suffix, status, body)
+		}
+	}
+}

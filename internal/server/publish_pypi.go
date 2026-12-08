@@ -5,6 +5,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,6 +24,32 @@ type pypiUpload struct {
 	sha256   string
 	filename string
 	file     publishFile
+}
+
+// metaPypiFiles lists, space-separated, the filenames a published version was
+// sent. The listing and the download route answer a published version from
+// this alone. A filename's name and version are not proof of publication: the
+// proxy cache shares the pypi/wheels/ prefix, so an upstream wheel cached for
+// the same name and version before the name was claimed sits beside the
+// published files, and serving by name and version would hand it out as one
+// of them.
+const metaPypiFiles = "pypi_files"
+
+func pypiFilesOf(ve manifest.VersionEntry) []string {
+	return strings.Fields(ve.Metadata[metaPypiFiles])
+}
+
+// pypiPublishedFile says whether version of pm is a published one, and if so
+// whether key is the stored object of a file that version was sent.
+func pypiPublishedFile(pm *manifest.PackageManifest, version, key string) (published, sent bool) {
+	if pm == nil || version == "" {
+		return false, false
+	}
+	idx := pypiVersionIndex(pm, version)
+	if idx < 0 || !isPublished(pm.Versions[idx]) {
+		return false, false
+	}
+	return true, slices.ContainsFunc(pypiFilesOf(pm.Versions[idx]), func(f string) bool { return manifest.PypiWheelKey(f) == key })
 }
 
 // pypiFieldLimit bounds each text field of the form. The long description is
@@ -83,12 +110,16 @@ func (s *Server) handlePypiUpload(w http.ResponseWriter, r *http.Request) {
 			publishError(w, typ, http.StatusServiceUnavailable, "the backend this version was published to is not configured")
 			return
 		}
-		if info, err := store.Head(ctx, up.file.key); err != nil || (info != nil && info.Exists) {
+		ve := next.Versions[idx]
+		if slices.Contains(pypiFilesOf(ve), up.filename) {
 			publishError(w, typ, http.StatusConflict, fmt.Sprintf(
 				"%s is already published here; a published file is immutable, so publish a new version", up.filename))
 			return
 		}
-		if err := s.storeEntry(ctx, store, nil, []publishFile{up.file}); err != nil {
+		ve.Metadata = cloneMeta(ve.Metadata)
+		ve.Metadata[metaPypiFiles] = strings.Join(append(pypiFilesOf(ve), up.filename), " ")
+		next.Versions[idx] = ve
+		if err := s.storeEntry(ctx, store, next, []publishFile{up.file}); err != nil {
 			s.logger.Error("publish failed", "type", typ, "name", name, "version", up.version, "error", err)
 			publishError(w, typ, http.StatusInternalServerError, "the upload could not be stored; nothing was kept")
 			return
@@ -96,6 +127,7 @@ func (s *Server) handlePypiUpload(w http.ResponseWriter, r *http.Request) {
 	default:
 		entry := publishedVersion(r, up.version, storageName, time.Now())
 		entry.Description = up.summary
+		entry.Metadata[metaPypiFiles] = up.filename
 		next.Versions = append(next.Versions, entry)
 		if err := s.storeEntry(ctx, store, next, []publishFile{up.file}); err != nil {
 			s.logger.Error("publish failed", "type", typ, "name", name, "version", up.version, "error", err)
@@ -190,7 +222,7 @@ func checkPypiUpload(up pypiUpload) string {
 		return "the form names no distribution or no version"
 	case up.file.path == "":
 		return "the form carries no file under content"
-	case up.filename == "" || strings.ContainsAny(up.filename, "/\\") || !isSafePath(up.filename):
+	case up.filename == "" || strings.ContainsAny(up.filename, "/\\ \t\r\n") || !isSafePath(up.filename):
 		return fmt.Sprintf("%q is not a distribution filename", up.filename)
 	case up.sha256 == "":
 		return "the form carries no sha256_digest, so the file cannot be checked"

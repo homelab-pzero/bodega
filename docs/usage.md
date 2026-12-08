@@ -5489,7 +5489,7 @@ A helm entry naming a classic chart (`redis`) keeps its meaning and does not rea
 }
 ```
 
-- **classifiers**: the classified files fetched beside the main artifact and POM. A Maven version publishes any number of them (`sources`, `javadoc`, a native build per platform) and no index lists them, so only the ones named here are cataloged. A classifier names a jar; `<classifier>@aar` or `<classifier>@war` names another extension, as Gradle writes it. Import refuses a classifier no repository path can carry.
+- **classifiers**: the classified files fetched beside the main artifact and POM. A Maven version publishes any number of them (`sources`, `javadoc`, a native build per platform) and no index lists them, so only the ones named here are cataloged. A classifier names a jar; `<classifier>@<extension>` names another extension, as Gradle writes it: `bin@zip`, `bin@tar.gz`, `linux-x86_64@exe`. A checksum or signature extension (`sha1`, `md5`, `sha256`, `sha512`, `asc`) is a companion of a file, not a classifier, and is refused. Import refuses a classifier no repository path can carry.
 
 The fetch records two keys under `metadata`: `maven_extension`, the main artifact's extension as the POM's `<packaging>` decides it (`jar`, `war`, `aar`, or `pom` for a BOM or parent that publishes its POM alone), and `maven_module`, `true` when the upstream published Gradle module metadata beside the POM. Both are bodega's to write; an edit changes which files the next upload and delete name.
 
@@ -8168,7 +8168,9 @@ A publish needs a token holding `write`, or `write` narrowed to the type (`write
 - `Authorization: Bearer <token>`, which npm sends from `_authToken`.
 - HTTP Basic with the token as the password and any username, which twine (`__token__`) and Maven (a `server` element in `settings.xml`) send.
 
-No credential, or one that matches no token, is `401` with `WWW-Authenticate: Basic`. A token without that type's write scope is `403` naming the scope it lacks, and an address outside `admin_permit_cidr` is `403` naming the address. Every refusal writes a `denied` audit row. The token appears in no log line, audit row or response: a row identifies a token by its id or by a prefix of its peppered hash, as the mutation gate does.
+No credential, or one that matches no token, is `401` with `WWW-Authenticate: Basic`. A token without that type's write scope is `403` naming the scope it lacks, and an address outside `admin_permit_cidr` is `403` naming the address.
+
+`mvn deploy` and Gradle's `maven-publish` read the artifact's `maven-metadata.xml` before they upload their own, so `write` and `write:maven` also reach a `GET` or `HEAD` of `maven-metadata.xml` and its checksums under `/maven/`, as `read:maven` does. That is the whole of what a write scope adds on the read routes: downloading an artifact still needs `read`, and `write:npm` or `write:pypi` reaches no Maven metadata. Every refusal writes a `denied` audit row. The token appears in no log line, audit row or response: a row identifies a token by its id or by a prefix of its peppered hash, as the mutation gate does.
 
 Mint one for a person or a runner with a fixed address:
 
@@ -8190,7 +8192,7 @@ registry=https://bodega.example.com/npm/
 npm publish
 ```
 
-A scoped package publishes the same way; npm writes the name as `@scope%2fname` and bodega reads it as `@scope/name`. The name has to pass npm's own rule for a new package. bodega records the version's `dependencies`, `bin` and `description` from the document and computes `dist.integrity` from the bytes it stored. `dist-tags.latest` is always the highest version held, so `npm publish --tag next` publishes the version and does not move a tag. `npm dist-tag` and `npm unpublish` are refused with `405`, and `npm deprecate`, which sends the whole packument back without a tarball, with `400`.
+A scoped package publishes the same way; npm writes the name as `@scope%2fname` and bodega reads it as `@scope/name`. The name has to pass npm's own rule for a new package. bodega keeps the version object npm sends, less `dist` and the readme, and serves it back in the packument, so `peerDependencies`, `peerDependenciesMeta`, `optionalDependencies`, `bundleDependencies`, `engines`, `os` and `cpu` reach the installer as they were published. `dist` is the registry's: `dist.tarball` names this server and `dist.integrity` is computed from the bytes bodega stored. `dist-tags.latest` is always the highest version held, so `npm publish --tag next` publishes the version and does not move a tag. `npm dist-tag` and `npm unpublish` are refused with `405`, and `npm deprecate`, which sends the whole packument back without a tarball, with `400`.
 
 ### PyPI
 
@@ -8245,7 +8247,7 @@ mvn deploy
 
 Gradle's `maven-publish` takes the same URL with `credentials { username = "ci"; password = System.getenv("BODEGA_TOKEN") }` on the repository.
 
-A deploy is many requests: every file, every file's checksums, then `maven-metadata.xml`. bodega computes `.sha1`, `.md5`, `.sha256` and `.sha512` for each file it stores, so Gradle finds the two Maven 3.9 does not send. Each checksum a client sends is compared with the file bodega stored; a mismatch is `400` and takes the file back out, so the deploy can send it again. The version is open from its first file until the `maven-metadata.xml` upload, which seals it. That upload is where the version is dated, admitted, pinned and attested, because only then is the main artifact known; it needs the POM to have arrived. A classified file must be a `jar`, `aar` or `war`, the extensions a manifest's `classifiers` can name.
+A deploy is many requests: every file, every file's checksums, then `maven-metadata.xml`. bodega computes `.sha1`, `.md5`, `.sha256` and `.sha512` for each file it stores, so Gradle finds the two Maven 3.9 does not send. Each checksum a client sends is compared with the file bodega stored; a mismatch is `400` and takes the file back out, so the deploy can send it again. The version is open from its first file until the `maven-metadata.xml` upload, which seals it. That upload is where the version is dated, admitted, pinned and attested, because only then is the main artifact known; it needs the POM to have arrived. A classified file may carry any extension the repository layout holds, so an assembly's `-bin.zip` and `-bin.tar.gz` or a CycloneDX `-cyclonedx.json` deploys beside the jar and is recorded in the version's `classifiers` as `bin@zip`, `bin@tar.gz` or `cyclonedx@json`.
 
 **Snapshots are not supported.** A path under a `-SNAPSHOT` version is refused with `400`. A published version is immutable and a SNAPSHOT is rewritten by every build, so the two cannot share a route. Deploy release versions, or keep snapshots in a repository built for them.
 
@@ -8276,7 +8278,7 @@ The `BODEGA_TOKEN` here is the one the exchange step in [CI token exchange](#ci-
 
 ### A published name is closed to upstream
 
-A name is published into only when its entry is hosted, or when it has no entry and the publish creates a hosted one. Once an entry holds a published version, every serving route for that type answers the name from bodega's own versions: the packument, the PEP 503 page and `maven-metadata.xml` list those versions alone, and an artifact of any other version is `404` rather than fetched. With `proxy_cache_enabled` on, a public package of the same name is never merged in, which is how a dependency confusion attack would reach an internal name.
+A name is published into only when its entry is hosted, or when it has no entry and the publish creates a hosted one. Once an entry holds a published version, every serving route for that type answers the name from bodega's own versions: the packument, the PEP 503 page and `maven-metadata.xml` list those versions alone, and an artifact of any other version is `404` rather than fetched. With `proxy_cache_enabled` on, a public package of the same name is never merged in, which is how a dependency confusion attack would reach an internal name. A published pypi version lists and serves the files twine sent for it and nothing else: a wheel the proxy cache stored for the same name and version before the name was published stays in storage, unlisted and answered `404`. A host profile is applied as it is to any other artifact: `maven-metadata.xml` and its checksums for a published artifact the profile excludes answer `404`, and its files `403`.
 
 The per-version checks are recorded on the admission row as `not_evaluated`, with the publisher named in the detail. Each judges what an upstream registry published: the age gate dates a release on the public registry, provenance and the integrations look the name up there, and a private name matching a public one would be judged as the other package. The allow-list check passes on the token's write scope, which is the authorization this route takes in place of an allow-list rule. The row's actor is `publish` and its identity is the token's label, or `<issuer>#<subject>` for an exchanged token, so `bodega audit admissions --type npm --name <name>` separates what was published from what was fetched.
 

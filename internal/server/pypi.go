@@ -203,23 +203,22 @@ func (s *Server) handlePypiPackage(w http.ResponseWriter, r *http.Request) {
 	var wheels []wheelEntry
 	for _, key := range keys {
 		filename := path.Base(key)
-		if !strings.HasSuffix(filename, ".whl") {
-			// An sdist is listed for a published distribution alone: twine
-			// uploads one beside the wheel, and nothing else bodega stores
-			// under this prefix has ever been one.
-			if !published || !pypiIsSdist(filename) {
-				continue
-			}
-			base, _ := pypiSdistBase(filename)
-			if _, ok := versionAfterName(base, normalized); !ok {
-				continue
-			}
+		if published {
+			// A published version lists the files it was sent and nothing
+			// else under its name and version, sdists included: twine uploads
+			// one beside the wheel, and nothing else bodega stores under this
+			// prefix has ever been one.
 			version := pypiPageVersion(pkgName, filename)
-			if (permit != nil && !permit(version)) || (named != nil && !named(version)) {
+			if pub, sent := pypiPublishedFile(pkg, version, key); pub {
+				if !sent || (permit != nil && !permit(version)) || (named != nil && !named(version)) {
+					continue
+				}
+				wheels = append(wheels, wheelEntry{relPath: strings.TrimPrefix(key, manifest.PypiWheelPrefix),
+					filename: filename, uploadTime: pypiUploadTime(pkg, version)})
 				continue
 			}
-			wheels = append(wheels, wheelEntry{relPath: strings.TrimPrefix(key, manifest.PypiWheelPrefix),
-				filename: filename, uploadTime: pypiUploadTime(pkg, version)})
+		}
+		if !strings.HasSuffix(filename, ".whl") {
 			continue
 		}
 		dist := wheelDistName(filename)
@@ -391,9 +390,12 @@ func (s *Server) handlePypiWheel(w http.ResponseWriter, r *http.Request) {
 
 	if dist != "" {
 		pkg, _ := s.store.GetPackage(r.Context(), manifest.TypePypi, normalized)
-		if holdsPublished(pkg) && !pypiHoldsVersion(pkg, pypiPageVersion(normalized, file)) {
-			http.Error(w, fmt.Sprintf("pypi %s is published to this server, and %s is not one of its published files", normalized, file), http.StatusNotFound)
-			return
+		if holdsPublished(pkg) {
+			version := pypiPageVersion(normalized, file)
+			if pub, sent := pypiPublishedFile(pkg, version, key); !pypiHoldsVersion(pkg, version) || (pub && !sent) {
+				http.Error(w, fmt.Sprintf("pypi %s is published to this server, and %s is not one of its published files", normalized, file), http.StatusNotFound)
+				return
+			}
 		}
 		if pkg != nil && packageMode(pkg) == manifest.ModeProxy {
 			if s.refuseWithheld(w, r, manifest.TypePypi, normalized, distVersion) {

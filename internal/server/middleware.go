@@ -1327,6 +1327,9 @@ func routeScope(r *http.Request) (scopes []string, pkgType string) {
 			return []string{audit.ScopeAdmin}, ""
 		}
 	}
+	if isRead && isMavenDeployRead(r) {
+		return []string{audit.ScopeRead, audit.ScopeWrite}, manifest.TypeMaven
+	}
 	if isRead {
 		return []string{audit.ScopeRead}, scopeTypeOf(p)
 	}
@@ -1360,6 +1363,23 @@ func isApproveVote(p string) bool {
 }
 
 // scopeTypeOf is the package type a read path serves, or "".
+// isMavenDeployRead reports a GET or HEAD of a maven-metadata.xml or one of
+// its checksums. `mvn deploy` and Gradle's maven-publish read the artifact's
+// current metadata before writing their merged copy, so a token that can
+// deploy has to be able to read it, and write:maven reaches it as read:maven
+// does. Only the metadata: a write token still cannot download an artifact.
+func isMavenDeployRead(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	p, ok := strings.CutPrefix(r.URL.Path, "/maven/")
+	if !ok {
+		return false
+	}
+	mp, ok := manifest.ParseMavenPath(p)
+	return ok && mp.Metadata && mp.Companion != "asc"
+}
+
 func scopeTypeOf(p string) string {
 	if t, _ := parseAPIPackagePath(p); t != "" {
 		return t

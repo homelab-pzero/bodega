@@ -171,3 +171,46 @@ func TestPypiPublishedNameNeverMergesUpstream(t *testing.T) {
 		t.Errorf("the published name reached upstream: %v", got)
 	}
 }
+
+// An object the proxy cache left at a filename a release later uploads is not
+// a published file: the upload replaces it, rather than being refused as a
+// second upload of a file nobody published, and the published bytes are what
+// is listed and served. A filename the release was sent stays immutable.
+func TestPypiUploadOverStaleCacheObject(t *testing.T) {
+	s, _ := publishServer(t)
+	caps := loadCaptured(t, "twine6")
+	if rec := servePublish(s, caps[0].request(publishWriteToken)); rec.Code != http.StatusOK {
+		t.Fatalf("first upload = %d %s", rec.Code, rec.Body)
+	}
+	second := pypiCapturedFile(t, caps[1])
+	var stale string
+	for _, f := range []string{twineWheel, twineSdist} {
+		if rec := getPath(s, "/pypi/wheels/"+f); rec.Code == http.StatusNotFound {
+			stale = f
+		}
+	}
+	if stale == "" {
+		t.Fatal("both captured files served after one upload")
+	}
+	if err := s.typeStore(manifest.TypePypi).Put(t.Context(), manifest.PypiWheelKey(stale), []byte("stale cached bytes")); err != nil {
+		t.Fatal(err)
+	}
+	if rec := getPath(s, "/pypi/wheels/"+stale); rec.Code != http.StatusNotFound {
+		t.Errorf("unpublished object at %s = %d before its upload; want 404", stale, rec.Code)
+	}
+	if rec := servePublish(s, caps[1].request(publishWriteToken)); rec.Code != http.StatusOK {
+		t.Fatalf("upload over a stale cache object = %d %s", rec.Code, rec.Body)
+	}
+	if rec := getPath(s, "/pypi/wheels/"+stale); rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), second) {
+		t.Errorf("%s = %d, want the published bytes", stale, rec.Code)
+	}
+	page := getPath(s, "/pypi/simple/bodega-widget/").Body.String()
+	for _, f := range []string{twineWheel, twineSdist} {
+		if !strings.Contains(page, f) {
+			t.Errorf("simple page lacks %s: %s", f, page)
+		}
+	}
+	if rec := servePublish(s, caps[1].request(publishWriteToken)); rec.Code != http.StatusConflict {
+		t.Errorf("second upload of %s = %d; want 409", stale, rec.Code)
+	}
+}
