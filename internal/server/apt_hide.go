@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ravinald/bodega/internal/aptsources"
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/deb822"
@@ -428,7 +429,8 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 	unavailable := map[string]string{}
 	for _, group := range s.aptMirrorGroups() {
 		mayHold := aptMirrorMayHold(group, served, servedKnown, s.aptMirrorRemembered(group, prev))
-		if !mayHold && (len(hidden) == 0 || unsigned) {
+		promised := s.aptMirrorPromisedGroup(group)
+		if !mayHold && !promised && (len(hidden) == 0 || unsigned) {
 			continue
 		}
 		// fail decides every group whose rewrite this rebuild cannot publish:
@@ -447,7 +449,7 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 				}
 				return
 			}
-			if mayHold {
+			if mayHold || promised {
 				msg := fmt.Sprintf("the index of mirrored apt group %s is unavailable: bodega has served hosts a rewrite of it, signed with its own key, and could not publish one since it started (%v); the archive's own Release is signed with a key those hosts do not trust or dated before the rewrite they hold, so it is not proxied in its place",
 					strings.Join(group, " "), err)
 				for _, codename := range group {
@@ -509,6 +511,7 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			}
 			maps.Copy(out, indexes)
 			maps.Copy(reusable, built)
+			s.keepAptMirrorPromise(group)
 		}
 		switch {
 		case failed != nil:
@@ -518,7 +521,7 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			s.logger.Info("rewrote and re-signed a mirrored apt group to drop hidden versions",
 				"group", strings.Join(group, " "), "dropped", dropped, "refiltered", refiltered)
 			publish()
-		case !servedKnown && mayHold, aptMirrorHeld(group, served, servedKnown, prev, upstreamDates):
+		case !servedKnown && mayHold, promised, aptMirrorHeld(group, served, servedKnown, prev, upstreamDates):
 			s.logger.Info("kept a mirrored apt group bodega-signed with nothing hidden, because its upstream Release is not newer than the rewrite hosts may hold",
 				"group", strings.Join(group, " "))
 			publish()
@@ -527,6 +530,62 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 		}
 	}
 	return out, reusable, unavailable
+}
+
+// aptPendUpstream fills in, for a snapshot that read no upstream, what
+// aptMirrorRewrites and aptProfileIndexes would have from local state alone.
+//
+// A group hosts may hold a rewrite of answers 503 the way fail answers one
+// with no rewrite published since start: the archive's Release is signed with
+// a key those hosts do not trust or dated before what they hold, so proxying
+// it in the meantime would break them. Every other group proxies, as it does
+// whenever its rewrite cannot be built. A profile's filtered codename is
+// routed under its archive with no index, which aptIndex answers 503 rather
+// than the 404 a codename this server does not serve gets.
+func (s *Server) aptPendUpstream(ctx context.Context, snap *aptSnapshot, views []aptProfileView) {
+	snap.local = true
+	served, servedKnown := s.aptMirrorRewriteDatesFrom(ctx)
+	prev := s.aptSnap.Load()
+	signed := s.aptSign.Load() != nil
+	promised := map[string]bool{}
+	for _, group := range s.aptMirrorGroups() {
+		mayHold := aptMirrorMayHold(group, served, servedKnown, s.aptMirrorRemembered(group, prev))
+		hides := slices.ContainsFunc(group, func(codename string) bool {
+			return len(snap.hidden.in(s.cfg.AptArchiveOf(codename))) > 0
+		})
+		for _, codename := range group {
+			switch {
+			case !signed:
+			case mayHold && hides:
+				promised[codename] = true
+			case mayHold || hides:
+				if snap.mirrorPending == nil {
+					snap.mirrorPending = map[string]bool{}
+				}
+				snap.mirrorPending[codename] = true
+			}
+		}
+		if !mayHold {
+			continue
+		}
+		if snap.mirrorUnavailable == nil {
+			snap.mirrorUnavailable = map[string]string{}
+		}
+		msg := fmt.Sprintf("the index of mirrored apt group %s is unavailable: bodega has served hosts a rewrite of it, signed with its own key, and the first rewrite since bodega started is in progress; the archive's own Release is signed with a key those hosts do not trust or dated before the rewrite they hold, so it is not proxied in its place; retry shortly",
+			strings.Join(group, " "))
+		for _, codename := range group {
+			snap.mirrorUnavailable[codename] = msg
+		}
+	}
+	s.aptMirrorPromised.Store(&promised)
+	for _, ps := range s.aptProfileSuites(views) {
+		if snap.profileSuites == nil {
+			snap.profileSuites = map[string]string{}
+			snap.profileBases = map[string]string{}
+		}
+		snap.profileSuites[ps.key] = ps.profile
+		snap.profileBases[ps.key] = ps.base
+	}
 }
 
 // aptMirrorRewriteDatesFrom reads the Date of the latest rewrite served per
@@ -751,6 +810,83 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 func (s *Server) aptMirrorRewritten(codename string) bool {
 	snap := s.aptSnap.Load()
 	return snap != nil && snap.mirrorRewritten[codename]
+}
+
+// aptMirrorTrust reports which key a host verifies this mirrored codename
+// against, bodega's or the distro keyring, and whether that is settled. Every
+// renderer of a client stanza (the startup banner, /api/v1/status, the client
+// plan) prints one only for a settled codename, because a host configured
+// from a stanza naming the wrong key fails apt update against the first
+// index bodega serves it, with nothing to say the stanza was the cause.
+//
+// Settled is: a rewrite the snapshot serves (bodega); a group the startup
+// snapshot promised bodega's key, which aptMirrorRewrites keeps bodega-signed
+// or at 503 until a rewrite publishes (bodega); a group held at 503 with no
+// signing key, which bodega cannot rewrite (distro); and a proxied group no
+// upstream read is pending for (distro). Unsettled is a group held at 503 with
+// a key, whose next rewrite may publish or whose upstream may have moved past
+// what hosts hold and return it to proxy, and a group the startup snapshot
+// proxies while the first upstream read decides whether a hide rewrites it.
+func (s *Server) aptMirrorTrust(codename string) (bodega, settled bool) {
+	switch {
+	case s.aptMirrorRewritten(codename):
+		return true, true
+	case s.aptMirrorPromisedGroup([]string{codename}):
+		return true, true
+	case s.aptMirrorUnavailable(codename) != "":
+		return false, s.aptSign.Load() == nil
+	}
+	snap := s.aptSnap.Load()
+	return false, snap == nil || !snap.local || !snap.mirrorPending[codename]
+}
+
+// aptMirrorWithheld lists the mirrored codenames aptMirrorTrust has not
+// settled.
+func (s *Server) aptMirrorWithheld() []string {
+	var out []string
+	for _, codename := range s.cfg.MirroredAptCodenames() {
+		if _, settled := s.aptMirrorTrust(codename); !settled {
+			out = append(out, codename)
+		}
+	}
+	return out
+}
+
+// aptMirrorPromisedGroup reports whether the startup snapshot promised a
+// member of group bodega's key: hosts may hold a rewrite of it and a hide
+// still applies, so the banner printed it bodega-signed. The promise holds
+// until a rewrite of the group publishes. Until then aptMirrorRewrites
+// publishes the group bodega-signed even with nothing to drop, or answers 503,
+// and never proxies it: the distro-signed Release is one a host configured
+// from that banner cannot verify.
+func (s *Server) aptMirrorPromisedGroup(group []string) bool {
+	promised := s.aptMirrorPromised.Load()
+	return promised != nil && slices.ContainsFunc(group, func(codename string) bool { return (*promised)[codename] })
+}
+
+// keepAptMirrorPromise releases the promise on group once a rewrite of it
+// has published; from then on the rewrite's recorded Date holds it.
+func (s *Server) keepAptMirrorPromise(group []string) {
+	promised := s.aptMirrorPromised.Load()
+	if promised == nil || !s.aptMirrorPromisedGroup(group) {
+		return
+	}
+	next := maps.Clone(*promised)
+	for _, codename := range group {
+		delete(next, codename)
+	}
+	s.aptMirrorPromised.Store(&next)
+}
+
+// aptMirrorSignedComponents is the Components: line of a mirrored codename
+// aptMirrorTrust says bodega signs: what the rewrite declares, or,
+// while the group is held with no rewrite in the snapshot, the components
+// the rewrite is built from.
+func (s *Server) aptMirrorSignedComponents(codename string) []string {
+	if c := s.aptServedComponents([]string{codename}); len(c) > 0 {
+		return c
+	}
+	return aptsources.MirroredComponentList(s.cfg.AptComponentsFor(codename))
 }
 
 // aptMirrorUnavailable returns why the loaded snapshot serves this mirrored

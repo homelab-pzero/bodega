@@ -12086,7 +12086,8 @@ Downgrading past 037 narrows the widened tokens back to `admin` and deletes any 
 | `rules[].scopes`     | The scopes the rule grants, in the [token scope](#token-scopes) syntax. `inventory` cannot be granted                                                                                                                                |
 | `oidc_token_ttl`     | Lifetime of every token an exchange mints. Default `15m`                                                                                                                                                                             |
 
-`bodega serve` fetches each issuer's discovery document and signing keys at startup and caches the keys.
+`bodega serve` fetches each issuer's discovery document and signing keys once it is listening and has told systemd it is ready, so a slow issuer never holds the start, and caches the keys.
+A request that needs a provider before that fetch has finished fetches the provider's document itself.
 A token naming a key the cache does not hold triggers a refetch, which is how a key rotation lands without a restart.
 An issuer that cannot be reached at startup is logged at `ERROR` and its tokens are refused; the server starts and serves everything else, and the next exchange naming that issuer tries discovery again, at most once a minute.
 
@@ -12852,6 +12853,14 @@ It is the answer to what an emitter would otherwise guess at, and the reason the
 
 - `public_url` is the configured value when there is one.
   With none set it is the origin of the request that asked, resolved through `X-Forwarded-Proto` when the peer is trusted.
+- `mirror_rewrites_ready` is `false` from start until the first rebuild that reads the mirrored upstreams has published, and `true` from then on, including on a server that mirrors nothing.
+  The server signals systemd that it is ready before that rebuild, because an upstream read has no bound and a slow archive would otherwise outlast `TimeoutStartSec`.
+  Until it publishes, a mirrored group hosts may hold a bodega-signed rewrite of answers `503` with `Retry-After` for its `InRelease`, `Release` and `Release.gpg`, a profile's filtered codename answers `503` with `Retry-After`, and every other mirrored codename is proxied.
+  A script that restarts the server and then fetches a mirrored index waits for this field rather than for `/healthz`.
+- `sources`, `host` and the client plan leave out a mirrored codename whose signing key that read decides, until it publishes: a group hosts may hold a rewrite of with no hide on it (the upstream may have moved past the rewrite and returned it to proxy), and a group a hide applies to that has no rewrite yet.
+  A group hosts may hold a rewrite of with a hide still on it is listed with bodega's key, and bodega keeps it bodega-signed, or answers `503`, until its rewrite publishes.
+  The startup banner lists the withheld codenames under `Not listed yet` and prints the whole file again once the read publishes; copy that second one.
+  A group still held at `503` after the read stays withheld until a rewrite of it publishes.
 - `notes` are the consequences of the form above them: the permanence of `[trusted=yes]`, or the fact that the first keyring fetch is authenticated by TLS alone.
 
 ### Mutation endpoints

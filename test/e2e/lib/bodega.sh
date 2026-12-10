@@ -46,9 +46,18 @@ e2e_config_set() {
 		sudo install -o root -g ${E2E_SERVICE_USER:-bodega} -m 0640 /tmp/e2e-cfg.json /etc/bodega/config.json"
 }
 
-# e2e_restart <alias> [seconds] — restart and wait for the listener to answer.
+# E2E_READY_BUDGET is the default wait of e2e_restart and e2e_wait_for_health:
+# the unit's TimeoutStartSec (docs/bodega.service) plus 30. systemctl restart
+# returns at READY=1, which comes before the mirrored apt rewrites are read, so
+# the time systemd used to spend blocked in the restart is now spent in the
+# readiness poll. A 30-second default sends a suite on while a mirrored group
+# still answers 503 and doctor refuses to write its stanza.
+E2E_READY_BUDGET=210
+
+# e2e_restart <alias> [seconds] — restart and wait for the listener to answer and
+# the mirrored apt rewrites to publish (see e2e_wait_for_health).
 e2e_restart() {
-	local alias="$1" budget="${2:-30}" waited=0
+	local alias="$1" budget="${2:-$E2E_READY_BUDGET}"
 	# reset-failed first, always. systemd's default start limit is 5 starts in
 	# 10 seconds and a suite walking several postures reaches that on a healthy
 	# service; once the limit trips, every later restart in the run is refused
@@ -57,14 +66,7 @@ e2e_restart() {
 	# reader to the wrong half of the system. A unit that genuinely cannot start
 	# still fails the health poll below, so nothing is masked.
 	e2e_on "$alias" "sudo systemctl reset-failed bodega; sudo systemctl restart bodega" || return 1
-	while [ "$waited" -lt "$budget" ]; do
-		if e2e_on "$alias" "curl -sf -o /dev/null --max-time 5 http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then
-			return 0
-		fi
-		sleep 1
-		waited=$((waited + 1))
-	done
-	return 1
+	e2e_wait_for_health "$alias" "$budget"
 }
 
 # e2e_reload <alias> — SIGHUP, for the things reload does cover.
@@ -112,22 +114,53 @@ e2e_apt_version() {
 	printf '%s' "$E2E_APT_VERSION"
 }
 
-# e2e_wait_for_health <alias> [seconds] — poll /healthz until it answers.
+# e2e_wait_for_health <alias> [seconds] — poll /healthz until it answers, then
+# /api/v1/status until apt.mirror_rewrites_ready is true, both inside one budget.
 #
 # Used after a deliberate kill, where the question is whether the supervisor
 # brings the process back and how long it takes. A fixed sleep answers neither:
 # too short and a working restart reads as a failure, too long and a unit that
 # never comes back costs the budget anyway.
+#
+# The server answers /healthz before it has read the mirrored apt upstreams, and
+# until it has, a mirrored group hosts hold a bodega-signed rewrite of answers
+# 503. A suite fetching one right after a restart wants the rewrite.
 e2e_wait_for_health() {
-	local alias="$1" budget="${2:-30}" waited=0
-	while [ "$waited" -lt "$budget" ]; do
-		if e2e_on "$alias" "curl -sf -o /dev/null --max-time 5 http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then
-			return 0
+	local alias="$1" budget="${2:-$E2E_READY_BUDGET}" healthy=no deadline left
+	# One deadline on the shell's clock, so the time each ssh and curl takes is
+	# spent from the budget, not only the sleeps between them, and a ready
+	# answer that lands after it is a timeout. Each ssh runs under the time
+	# left as its E2E_SSH_TIMEOUT, because a session that is slow to start
+	# would otherwise spend up to the default 300 seconds past the deadline.
+	deadline=$((SECONDS + budget))
+	while left=$((deadline - SECONDS)) && [ "$left" -gt 0 ]; do
+		if [ "$healthy" = no ]; then
+			if E2E_SSH_TIMEOUT=$(e2e_budget_cap "$left") e2e_on "$alias" "curl -sf -o /dev/null --max-time $left http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then
+				healthy=yes
+				continue
+			fi
+		elif E2E_SSH_TIMEOUT=$(e2e_budget_cap "$left") e2e_on "$alias" "curl -s --max-time $left http://127.0.0.1:8080/api/v1/status | grep -Eq '\"mirror_rewrites_ready\": *true'" >/dev/null 2>&1; then
+			if [ "$SECONDS" -le "$deadline" ]; then
+				return 0
+			fi
+			return 1
 		fi
+		left=$((deadline - SECONDS))
+		[ "$left" -gt 0 ] || break
 		sleep 1
-		waited=$((waited + 1))
 	done
 	return 1
+}
+
+# e2e_budget_cap <seconds> — the smaller of <seconds> and E2E_SSH_TIMEOUT, so a
+# wait's remaining budget never raises the per-command ssh limit.
+e2e_budget_cap() {
+	local cap="${E2E_SSH_TIMEOUT:-300}"
+	if [ "$1" -lt "$cap" ]; then
+		printf '%s' "$1"
+	else
+		printf '%s' "$cap"
+	fi
 }
 
 # e2e_apt_mirror_groups <apt_upstreams JSON> — one line per stanza the banner
